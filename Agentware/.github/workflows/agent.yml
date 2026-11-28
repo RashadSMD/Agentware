@@ -1,0 +1,61 @@
+name: build-agent
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+# Least-privilege permissions: read repo & CI logs, post/update PR comments only.
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+
+# Prevent duplicate runs for the same failed CI workflow_run from stacking.
+concurrency:
+  group: build-agent-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  report-failure:
+    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      # SECURITY: workflow_run jobs execute in the context of the default branch with
+      # elevated trust (including write permissions and secrets access). This workflow
+      # MUST NEVER check out, build, or execute the PR's untrusted code; it checks out
+      # only the default branch agent code and reads CI logs strictly via the GitHub API.
+      - name: Checkout default branch agent code only
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run build-agent (read-only failure reporter and AI diagnoser)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_NUMBERS: ${{ toJson(github.event.workflow_run.pull_requests.*.number) }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          AGENT_ENABLED: ${{ vars.AGENT_ENABLED }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          LLM_MODELS: ${{ vars.LLM_MODELS }}
+        run: python -m agent.main
+
+      - name: Upload audit log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-agent-audit-${{ github.event.workflow_run.id }}
+          path: audit_log.jsonl
+          if-no-files-found: ignore

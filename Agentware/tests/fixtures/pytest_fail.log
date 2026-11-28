@@ -1,0 +1,31 @@
+2026-11-27T15:01:10.1234567Z ##[group]Run pytest
+2026-11-27T15:01:10.1240000Z [36;1mpytest[0m
+2026-11-27T15:01:10.5000000Z ============================= test session starts ==============================
+2026-11-27T15:01:10.5010000Z platform linux -- Python 3.11.9, pytest-8.3.3, pluggy-1.5.0
+2026-11-27T15:01:10.5020000Z rootdir: /home/runner/work/Agentware/Agentware
+2026-11-27T15:01:10.5030000Z collected 5 items
+2026-11-27T15:01:10.5040000Z 
+2026-11-27T15:01:10.5100000Z tests/test_calculator.py [32m.[0m[32m.[0m[31mF[0m[32m.[0m[31mF[0m[31m                                          [100%][0m
+2026-11-27T15:01:10.5110000Z 
+2026-11-27T15:01:10.5120000Z =================================== FAILURES ===================================
+2026-11-27T15:01:10.5130000Z [31m[1m________________________________ test_multiply _________________________________[0m
+2026-11-27T15:01:10.5140000Z 
+2026-11-27T15:01:10.5150000Z     def test_multiply():
+2026-11-27T15:01:10.5160000Z >       assert multiply(3, 4) == 12
+2026-11-27T15:01:10.5170000Z [1m[31mE       assert 7 == 12[0m
+2026-11-27T15:01:10.5180000Z [1m[31mE        +  where 7 = multiply(3, 4)[0m
+2026-11-27T15:01:10.5190000Z 
+2026-11-27T15:01:10.5200000Z [1m[31mtests/test_calculator.py[0m:18: AssertionError
+2026-11-27T15:01:10.5210000Z [31m[1m_____________________________ test_divide_by_zero ______________________________[0m
+2026-11-27T15:01:10.5220000Z 
+2026-11-27T15:01:10.5230000Z     def test_divide_by_zero():
+2026-11-27T15:01:10.5240000Z         with pytest.raises(ZeroDivisionError):
+2026-11-27T15:01:10.5250000Z >           divide(10, 0)
+2026-11-27T15:01:10.5260000Z [1m[31mE           Failed: DID NOT RAISE <class 'ZeroDivisionError'>[0m
+2026-11-27T15:01:10.5270000Z 
+2026-11-27T15:01:10.5280000Z [1m[31mtests/test_calculator.py[0m:29: Failed
+2026-11-27T15:01:10.5290000Z =========================== short test summary info ============================
+2026-11-27T15:01:10.5300000Z [31mFAILED[0m tests/test_calculator.py::test_multiply - assert 7 == 12
+2026-11-27T15:01:10.5310000Z [31mFAILED[0m tests/test_calculator.py::test_divide_by_zero - Failed: DID NOT RAISE <class 'ZeroDivisionError'>
+2026-11-27T15:01:10.5320000Z [31m========================= [31m[1m2 failed[0m, [32m3 passed[0m[31m in 0.14s[0m[31m ==========================[0m
+2026-11-27T15:01:10.5330000Z ##[error]Process completed with exit code 1.

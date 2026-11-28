@@ -1,0 +1,180 @@
+"""Thin GitHub REST API client using requests with strict API call budget."""
+
+from typing import Any
+import requests
+
+from agent.audit import AuditLogger
+from agent.config import DEFAULT_GITHUB_API_URL, DEFAULT_MAX_API_CALLS, DEFAULT_TIMEOUT_SECONDS
+
+
+class ApiBudgetExceededError(RuntimeError):
+    """Raised when the configured maximum number of GitHub API calls is reached."""
+
+
+class GitHubClient:
+    """Minimal read/comment GitHub REST API client."""
+
+    def __init__(
+        self,
+        token: str,
+        audit: AuditLogger,
+        api_url: str = DEFAULT_GITHUB_API_URL,
+        max_api_calls: int = DEFAULT_MAX_API_CALLS,
+        timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+        session: requests.Session | None = None,
+    ) -> None:
+        self.token = token
+        self.audit = audit
+        self.api_url = api_url.rstrip("/")
+        self.max_api_calls = max_api_calls
+        self.timeout_seconds = timeout_seconds
+        self.api_calls = 0
+        self.session = session or requests.Session()
+
+    def _headers(self) -> dict[str, str]:
+        """Build standard GitHub REST API request headers."""
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "build-agent-stage1",
+        }
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        return headers
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        stream: bool = False,
+        allow_redirects: bool = True,
+    ) -> requests.Response:
+        """Execute a budgeted GitHub REST API request and log method + path."""
+        if self.api_calls >= self.max_api_calls:
+            raise ApiBudgetExceededError(
+                f"API call budget exceeded ({self.max_api_calls} calls maximum)."
+            )
+
+        self.api_calls += 1
+        self.audit.log("api_call", method=method.upper(), path=path)
+
+        url = f"{self.api_url}{path}"
+        response = self.session.request(
+            method=method.upper(),
+            url=url,
+            headers=self._headers(),
+            params=params,
+            json=json_body,
+            stream=stream,
+            allow_redirects=allow_redirects,
+            timeout=self.timeout_seconds,
+        )
+        response.raise_for_status()
+        return response
+
+    def get_prs_for_commit(self, repo: str, sha: str) -> list[dict[str, Any]]:
+        """List pull requests associated with a commit SHA."""
+        path = f"/repos/{repo}/commits/{sha}/pulls"
+        response = self._request("GET", path, params={"per_page": 100})
+        data = response.json()
+        return data if isinstance(data, list) else []
+
+    def list_run_jobs(self, repo: str, run_id: str | int) -> list[dict[str, Any]]:
+        """List jobs for a workflow run."""
+        jobs: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            path = f"/repos/{repo}/actions/runs/{run_id}/jobs"
+            response = self._request("GET", path, params={"per_page": 100, "page": page})
+            payload = response.json()
+            batch = payload.get("jobs", []) if isinstance(payload, dict) else []
+            jobs.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return jobs
+
+    def download_job_log(self, repo: str, job_id: str | int, max_bytes: int) -> bytes:
+        """Download a job log, following redirects and keeping at most the tail max_bytes."""
+        path = f"/repos/{repo}/actions/jobs/{job_id}/logs"
+        response = self._request("GET", path, stream=True, allow_redirects=True)
+        try:
+            tail = bytearray()
+            received_chunks = False
+            for chunk in response.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                received_chunks = True
+                tail.extend(chunk)
+                if len(tail) > max_bytes:
+                    del tail[:-max_bytes]
+
+            if not received_chunks:
+                raw_content = getattr(response, "content", b"")
+                if isinstance(raw_content, (bytes, bytearray)) and raw_content:
+                    return bytes(raw_content[-max_bytes:])
+
+            return bytes(tail)
+        finally:
+            close_fn = getattr(response, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def list_pr_comments(self, repo: str, pr_number: int) -> list[dict[str, Any]]:
+        """List issue comments on a pull request."""
+        comments: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            path = f"/repos/{repo}/issues/{pr_number}/comments"
+            response = self._request("GET", path, params={"per_page": 100, "page": page})
+            batch = response.json()
+            if not isinstance(batch, list):
+                break
+            comments.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return comments
+
+    def get_workflow_run(self, repo: str, run_id: str | int) -> dict[str, Any]:
+        """Fetch metadata for a single workflow run."""
+        path = f"/repos/{repo}/actions/runs/{run_id}"
+        response = self._request("GET", path)
+        data = response.json()
+        return data if isinstance(data, dict) else {}
+
+    def list_workflow_runs(
+        self,
+        repo: str,
+        workflow_id: str | int,
+        branch: str = "main",
+        per_page: int = 10,
+        status: str = "completed",
+    ) -> list[dict[str, Any]]:
+        """List recent completed runs of a workflow on a branch for flaky context."""
+        path = f"/repos/{repo}/actions/workflows/{workflow_id}/runs"
+        response = self._request(
+            "GET",
+            path,
+            params={"branch": branch, "per_page": per_page, "status": status},
+        )
+        payload = response.json()
+        runs = payload.get("workflow_runs", []) if isinstance(payload, dict) else []
+        return runs if isinstance(runs, list) else []
+
+    def create_pr_comment(self, repo: str, pr_number: int, body: str) -> dict[str, Any]:
+        """Create a new comment on a pull request."""
+        path = f"/repos/{repo}/issues/{pr_number}/comments"
+        response = self._request("POST", path, json_body={"body": body})
+        data = response.json()
+        return data if isinstance(data, dict) else {}
+
+    def update_pr_comment(self, repo: str, comment_id: int, body: str) -> dict[str, Any]:
+        """Update an existing pull request comment by ID."""
+        path = f"/repos/{repo}/issues/comments/{comment_id}"
+        response = self._request("PATCH", path, json_body={"body": body})
+        data = response.json()
+        return data if isinstance(data, dict) else {}
