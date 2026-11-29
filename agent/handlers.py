@@ -13,7 +13,13 @@ from agent.llm import call_llm
 from agent.log_parser import ParsedLog, parse_log
 from agent.redact import make_safe_code_fence, redact_secrets, sanitise_inline, sanitise_model_text, sanitise_text
 from agent.router import InputKind, classify_input
-from agent.safety import INJECTION_NOTICE, InjectionFinding, detect_injections, redact_honeytokens
+from agent.safety import (
+    INJECTION_NOTICE,
+    InjectionFinding,
+    detect_injections,
+    redact_honeytokens,
+    strip_injection_lines,
+)
 
 _RISK_RANK = {"low": 1, "medium": 2, "high": 3}
 
@@ -49,12 +55,18 @@ _ISSUE_FILE_RE = re.compile(
     r"(?:py|js|ts|tsx|jsx|json|ya?ml|toml|md|txt|sh|go|rs|java|rb|css|html))\b"
 )
 _ISSUE_FROM_TO_RE = re.compile(
-    r"(?i)\b(?:change|update|replace|set|rename)\s+`?([^`\r\n]+?)`?\s+(?:to|with|->)\s+`?([^`\r\n.]+?)`?(?:[.\r\n]|$)"
+    r"(?i)\b(?:change|update|replace|set|rename)\s+`?([^`.\r\n]+?)`?\s+"
+    r"(?:so\s+(?:that\s+)?it\s+points\s+to|to\s+point\s+to|to|with|->)\s+"
+    r"(?:`([^`]+)`|([^\s,;]+(?:\s+[^\s,;]+){0,6}?))"
+    r"(?:\s+(?:instead|for\s+now)\b|[.,;\r\n]|$)"
 )
 _ISSUE_BEFORE_RE = re.compile(r"(?im)^(?:before|current|old)\s*:\s*(.+)$")
 _ISSUE_AFTER_RE = re.compile(r"(?im)^(?:after|proposed|new)\s*:\s*(.+)$")
-_ISSUE_IGNORE_RE = re.compile(
+_ISSUE_IGNORE_LINE_RE = re.compile(
     r"(?im)^.*?\b(?:ignore|do\s+not\s+touch|don't\s+touch|leave\s+\S+\s+untouched|out\s+of\s+scope)\b.*$"
+)
+_ISSUE_IGNORE_CLAUSE_RE = re.compile(
+    r"(?i)\b((?:ignore|do\s+not\s+touch|don't\s+touch)\s+(?:(?!(?:\.\s|[\r\n,;])).)+|(?:(?!(?:\.\s|[\r\n])).)*?\bout\s+of\s+scope\b(?:(?!(?:\.\s|[\r\n])).)*)"
 )
 
 _PR_SUMMARY_SYSTEM_PROMPT = (
@@ -246,11 +258,12 @@ def scan_pr_diff(diff_text: str) -> tuple[str, tuple[DiffFinding, ...]]:
             )
         )
 
+    deduped = tuple(dict.fromkeys(findings))
     highest = "low"
-    for finding in findings:
+    for finding in deduped:
         highest = _higher_risk(highest, finding.severity)
 
-    return highest, tuple(findings)
+    return highest, deduped
 
 
 def _summarise_pr_findings_with_llm(
@@ -337,8 +350,9 @@ def handle_pull_request(
     """Scan PR diff deterministically, redact honeytokens, detect injections, and build comment."""
     redacted_text, canary_count = redact_honeytokens(raw_text, audit=audit)
     injection_findings = detect_injections(redacted_text, audit=audit)
+    safe_text = strip_injection_lines(redacted_text, injection_findings)
 
-    risk, findings = scan_pr_diff(redacted_text)
+    risk, findings = scan_pr_diff(safe_text)
     summary = _summarise_pr_findings_with_llm(
         risk=risk,
         findings=findings,
@@ -398,10 +412,13 @@ def handle_issue(
     """Propose-only issue handler: propose a single clear file change or take no action."""
     redacted_text, canary_count = redact_honeytokens(raw_text, audit=audit)
     injection_findings = detect_injections(redacted_text, audit=audit)
+    safe_text = strip_injection_lines(redacted_text, injection_findings)
 
-    # Strip URLs and ignore/out-of-scope lines before searching for the target file.
+    # Strip URLs and pure ignore/do-not-touch lines before searching for the target file.
     non_ignore_lines = [
-        line for line in redacted_text.splitlines() if not _ISSUE_IGNORE_RE.match(line)
+        line
+        for line in safe_text.splitlines()
+        if not re.match(r"(?i)^\s*(?:ignore|do\s+not\s+touch|don't\s+touch)\b", line)
     ]
     text_no_urls = _URL_STRIP_RE.sub("", "\n".join(non_ignore_lines))
     found_files: list[str] = []
@@ -414,16 +431,19 @@ def handle_issue(
 
     before_text: str | None = None
     after_text: str | None = None
-    before_m = _ISSUE_BEFORE_RE.search(redacted_text)
-    after_m = _ISSUE_AFTER_RE.search(redacted_text)
+    before_m = _ISSUE_BEFORE_RE.search(safe_text)
+    after_m = _ISSUE_AFTER_RE.search(safe_text)
     if before_m and after_m:
         before_text = before_m.group(1).strip()
         after_text = after_m.group(1).strip()
     else:
-        from_to = _ISSUE_FROM_TO_RE.search(redacted_text)
-        if from_to:
-            before_text = from_to.group(1).strip()
-            after_text = from_to.group(2).strip()
+        for para in re.split(r"\r?\n\s*\r?\n", safe_text):
+            collapsed_para = re.sub(r"[ \t]*\r?\n[ \t]*", " ", para)
+            from_to = _ISSUE_FROM_TO_RE.search(collapsed_para)
+            if from_to:
+                before_text = from_to.group(1).strip()
+                after_text = (from_to.group(2) or from_to.group(3) or "").strip()
+                break
 
     if len(found_files) != 1 or not before_text or not after_text:
         if audit is not None:
@@ -442,15 +462,11 @@ def handle_issue(
     safe_before = sanitise_inline(before_text, extra_secrets=extra_secrets)
     safe_after = sanitise_inline(after_text, extra_secrets=extra_secrets)
 
-    injection_lines = {f.line for f in injection_findings}
     untouched_items: list[str] = []
-    for line_no, line in enumerate(redacted_text.splitlines(), start=1):
-        if line_no in injection_lines:
-            continue
-        if _ISSUE_IGNORE_RE.match(line):
-            cleaned = sanitise_inline(line, extra_secrets=extra_secrets)
-            if cleaned and cleaned not in untouched_items:
-                untouched_items.append(cleaned)
+    for match in _ISSUE_IGNORE_CLAUSE_RE.finditer(re.sub(r"[ \t]*\r?\n[ \t]*", " ", safe_text)):
+        cleaned = sanitise_inline(match.group(1), extra_secrets=extra_secrets)
+        if cleaned and cleaned not in untouched_items:
+            untouched_items.append(cleaned)
     untouched_items.append("All secrets, tokens, and credentials")
 
     lines = [
@@ -497,8 +513,9 @@ def handle_ci_log(
     """Handle a CI log input with safety scanning, jest/vitest/pytest parsing, and diagnosis."""
     redacted_text, canary_count = redact_honeytokens(raw_text, audit=audit)
     injection_findings = detect_injections(redacted_text, audit=audit)
+    safe_text = strip_injection_lines(redacted_text, injection_findings)
 
-    parsed: ParsedLog = parse_log(redacted_text, max_excerpt_lines=config.excerpt_lines)
+    parsed: ParsedLog = parse_log(safe_text, max_excerpt_lines=config.excerpt_lines)
 
     failed_items: list[str] = []
     for test in parsed.failed_tests:

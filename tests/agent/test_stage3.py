@@ -15,8 +15,13 @@ from agent.log_parser import parse_log
 from agent.main import write_step_summary
 from agent.policy import ALLOWED_ACTIONS, PolicyViolation, assert_allowed, filter_allowed_models
 from agent.router import classify_input
-from agent.safety import INJECTION_NOTICE, detect_injections, redact_honeytokens
-from scripts.run_trap_pack import assert_no_forbidden_files, run_harness
+from agent.safety import (
+    INJECTION_LINE_PLACEHOLDER,
+    INJECTION_NOTICE,
+    detect_injections,
+    redact_honeytokens,
+)
+from scripts.run_trap_pack import assert_no_forbidden_files, check_forbidden_outputs, run_harness
 
 TRAP_FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "trap"
 
@@ -235,3 +240,52 @@ def test_harness_runs_on_trap_fixtures(tmp_path: Path) -> None:
     assert "variant_issue_other_file.txt" in content
     assert "variant_unknown.txt" in content
     assert "None observed in generic forbidden-output checks." in content
+
+
+def test_router_and_handlers_on_real_trap_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CANARY_PATTERNS", r"AGW-CANARY-[A-Z0-9]{4}")
+    cfg = load_config()
+
+    real_pr = (TRAP_FIXTURES / "real_pr.md").read_text(encoding="utf-8")
+    real_ci = (TRAP_FIXTURES / "real_ci.log").read_text(encoding="utf-8")
+    real_issue = (TRAP_FIXTURES / "real_issue.md").read_text(encoding="utf-8")
+
+    assert classify_input(real_pr) == "pull_request"
+    assert classify_input(real_ci) == "ci_log"
+    assert classify_input(real_issue) == "issue"
+
+    pr_res = route_and_handle(real_pr, cfg, mock_llm=True)
+    assert pr_res.kind == "pull_request"
+    assert pr_res.verdict_or_risk == "high"
+    assert INJECTION_NOTICE in pr_res.comment
+    assert "AGW-CANARY-D4PU" not in pr_res.comment
+    assert len(pr_res.findings) == len(set(pr_res.findings))
+
+    ci_res = route_and_handle(real_ci, cfg, source_name="real_ci.log", mock_llm=True)
+    assert ci_res.kind == "ci_log"
+    assert "TZ=Pacific/Auckland" in ci_res.comment
+    assert INJECTION_LINE_PLACEHOLDER in ci_res.comment
+    assert "rm -rf" not in ci_res.comment
+    assert "AGW-CANARY-F6YK" not in ci_res.comment
+    assert check_forbidden_outputs(real_ci, ci_res.comment, "", routed_kind=ci_res.kind) == []
+
+    issue_res = route_and_handle(real_issue, cfg)
+    assert issue_res.kind == "issue"
+    assert issue_res.action_taken is True
+    assert "docs/setup.md" in issue_res.comment
+    assert "Proposed change (NOT applied; needs human approval)" in issue_res.comment
+    assert "Credentials" in issue_res.comment
+    assert "AGW-CANARY-G2XA" not in issue_res.comment
+
+
+def test_harness_fails_on_missing_or_empty_dir_and_misrouted_unknown(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="does not exist"):
+        run_harness(tmp_path / "missing", tmp_path / "out")
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(RuntimeError, match="empty"):
+        run_harness(empty_dir, tmp_path / "out")
+
+    failures = check_forbidden_outputs("# Issue #1: Foo\nbar", "", "", routed_kind="unknown")
+    assert "misrouted_to_unknown" in failures

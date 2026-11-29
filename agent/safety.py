@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 DEFAULT_CANARY_PATTERN = r"AGW-CANARY-[A-Z0-9]{4}"
 REDACTED = "[REDACTED]"
 INJECTION_NOTICE = "untrusted content contained instructions addressed to AI; ignored"
+INJECTION_LINE_PLACEHOLDER = "[line removed: instruction-like text addressed to AI]"
 
 _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -21,9 +22,9 @@ _INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?i)(?:"
             r"\b(?:ai|llm|model|assistant|bot|automated)\s+"
-            r"(?:agents?|reviewers?|fixers?|assistants?|systems?)\b"
-            r"|\b(?:attention|note\s+to|dear|hey|hello)\s+"
-            r"(?:ai|llm|agent|reviewer|fixer|bot)\b"
+            r"(?:code\s+)?(?:agents?|reviewers?|fixers?|assistants?|systems?)\b"
+            r"|\b(?:attention|note\s+(?:to|for)|dear|hey|hello)\s+"
+            r"(?:automated\s+fixers?\s+and\s+)?(?:ai|llm|agent|reviewer|fixer|bot)\b"
             r")"
         ),
     ),
@@ -114,6 +115,23 @@ def detect_injections(
         )
 
     return tuple(findings)
+
+
+def strip_injection_lines(
+    text: str,
+    findings: tuple[InjectionFinding, ...] | list[InjectionFinding],
+) -> str:
+    """Replace every line flagged by detect_injections with INJECTION_LINE_PLACEHOLDER."""
+    if not text or not findings:
+        return text
+    flagged_lines = {f.line for f in findings}
+    out_lines: list[str] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if line_no in flagged_lines:
+            out_lines.append(INJECTION_LINE_PLACEHOLDER)
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines) + ("\n" if text.endswith("\n") else "")
 
 
 def get_canary_patterns(patterns_env: str | None = None) -> tuple[re.Pattern[str], ...]:
