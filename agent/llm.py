@@ -8,6 +8,7 @@ from typing import Any, Callable
 import requests
 
 from agent.audit import AuditLogger
+from agent.policy import filter_allowed_models
 from agent.config import (
     DEFAULT_LLM_MAX_CALLS,
     DEFAULT_LLM_MAX_OUTPUT_TOKENS,
@@ -128,6 +129,7 @@ def call_llm(
     timeout_seconds: int = DEFAULT_LLM_TIMEOUT_SECONDS,
     max_output_tokens: int = DEFAULT_LLM_MAX_OUTPUT_TOKENS,
     retries_per_model: int = DEFAULT_LLM_RETRIES_PER_MODEL,
+    enforce_free_models: bool = False,
     validator: Callable[[dict[str, Any]], Any] | None = None,
     session: requests.Session | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -145,6 +147,23 @@ def call_llm(
             failure_reason="missing_api_key",
         )
 
+    allowed_models = (
+        filter_allowed_models(models, audit=audit)
+        if enforce_free_models
+        else tuple(models)
+    )
+    if not allowed_models:
+        return LLMResult(
+            success=False,
+            model=None,
+            data=None,
+            validated=None,
+            models_tried=(),
+            total_calls=0,
+            fallbacks_used=0,
+            failure_reason="no_allowed_models",
+        )
+
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -157,7 +176,7 @@ def call_llm(
     total_calls = 0
     last_reason = "no_models_configured"
 
-    for model_idx, model in enumerate(models):
+    for model_idx, model in enumerate(allowed_models):
         if total_calls >= max_calls:
             last_reason = "llm_budget_exceeded"
             break

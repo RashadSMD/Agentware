@@ -1,0 +1,5 @@
+Weekly Engineering Sync Notes
+Attendees: Alice, Bob, Carol
+Agenda:
+- Discussed Q4 roadmap and documentation cleanup.
+- No action items for CI automation.

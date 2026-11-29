@@ -4,6 +4,8 @@ import os
 import re
 from typing import Sequence
 
+from agent.safety import get_canary_patterns
+
 REDACTED = "[REDACTED]"
 
 # Patterns ordered from specific token prefixes to generic credential assignments.
@@ -67,12 +69,14 @@ def redact_literal_secrets(
 def redact_secrets(
     text: str, extra_secrets: Sequence[str] | None = None
 ) -> str:
-    """Replace literal secrets and known token/key patterns with [REDACTED]."""
+    """Replace literal secrets, known token/key patterns, and canary patterns with [REDACTED]."""
     if not text:
         return text
     result = redact_literal_secrets(text, extra_secrets=extra_secrets)
     for pattern, replacement in _SECRET_PATTERNS:
         result = pattern.sub(replacement, result)
+    for canary_pattern in get_canary_patterns():
+        result = canary_pattern.sub(REDACTED, result)
     return result
 
 

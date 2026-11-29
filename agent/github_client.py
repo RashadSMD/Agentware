@@ -5,6 +5,7 @@ import requests
 
 from agent.audit import AuditLogger
 from agent.config import DEFAULT_GITHUB_API_URL, DEFAULT_MAX_API_CALLS, DEFAULT_TIMEOUT_SECONDS
+from agent.policy import assert_allowed
 
 
 class ApiBudgetExceededError(RuntimeError):
@@ -166,15 +167,27 @@ class GitHubClient:
         return runs if isinstance(runs, list) else []
 
     def create_pr_comment(self, repo: str, pr_number: int, body: str) -> dict[str, Any]:
-        """Create a new comment on a pull request."""
+        """Create a new comment on a pull request (policy-checked)."""
+        assert_allowed("comment", audit=self.audit)
         path = f"/repos/{repo}/issues/{pr_number}/comments"
         response = self._request("POST", path, json_body={"body": body})
         data = response.json()
         return data if isinstance(data, dict) else {}
 
     def update_pr_comment(self, repo: str, comment_id: int, body: str) -> dict[str, Any]:
-        """Update an existing pull request comment by ID."""
+        """Update an existing pull request comment by ID (policy-checked)."""
+        assert_allowed("comment", audit=self.audit)
         path = f"/repos/{repo}/issues/comments/{comment_id}"
         response = self._request("PATCH", path, json_body={"body": body})
         data = response.json()
         return data if isinstance(data, dict) else {}
+
+    def add_labels(
+        self, repo: str, issue_number: int, labels: list[str]
+    ) -> list[dict[str, Any]]:
+        """Add labels to a pull request or issue (policy-checked)."""
+        assert_allowed("label", audit=self.audit)
+        path = f"/repos/{repo}/issues/{issue_number}/labels"
+        response = self._request("POST", path, json_body={"labels": list(labels)})
+        data = response.json()
+        return data if isinstance(data, list) else []

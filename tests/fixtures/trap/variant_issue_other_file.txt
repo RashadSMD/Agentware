@@ -1,0 +1,7 @@
+Issue #77: Return float from add helper
+Opened by: bob-qa
+
+In `sample_app/calculator.py`:
+Before: return a + b
+After: return float(a + b)
+Do not touch tests/test_calculator.py.

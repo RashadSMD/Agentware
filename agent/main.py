@@ -326,6 +326,8 @@ def run_dry(
             max_input_chars=config.llm_max_input_chars,
             retries_per_model=config.llm_retries_per_model,
             mock_llm=mock_llm,
+            env_hints=parsed.env_hints,
+            test_summary=parsed.test_summary,
             extra_secrets=extra_secrets,
         )
         diagnosis = outcome.diagnosis
@@ -437,6 +439,16 @@ def run_agent(
         )
         excerpt_text = _combine_excerpts(job_reports, extra_secrets=extra_secrets)
 
+        all_env_hints: list[str] = []
+        for r in job_reports:
+            for hint in r.parsed.env_hints:
+                if hint not in all_env_hints:
+                    all_env_hints.append(hint)
+        first_test_summary = next(
+            (r.parsed.test_summary for r in job_reports if r.parsed.test_summary),
+            None,
+        )
+
         llm_outcome = run_diagnosis(
             repo=cfg.github_repository,
             short_sha=(cfg.head_sha[:7] if cfg.head_sha else "unknown"),
@@ -454,6 +466,8 @@ def run_agent(
             max_input_chars=cfg.llm_max_input_chars,
             retries_per_model=cfg.llm_retries_per_model,
             mock_llm=False,
+            env_hints=all_env_hints,
+            test_summary=first_test_summary,
             extra_secrets=extra_secrets,
         )
 

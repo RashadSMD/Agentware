@@ -97,9 +97,11 @@ def build_user_prompt(
     failed_jobs: Sequence[str],
     history_line: str | None,
     redacted_log_section: str,
+    env_hints: Sequence[str] | None = None,
+    test_summary: str | None = None,
     extra_secrets: Sequence[str] | None = None,
 ) -> str:
-    """Build the user prompt containing metadata, optional flaky history, and untrusted logs."""
+    """Build the user prompt containing metadata, optional flaky/env context, and untrusted logs."""
     jobs_str = ", ".join(sanitise_inline(j, extra_secrets=extra_secrets) for j in failed_jobs) or "none"
     lines = [
         f"Repository: {sanitise_inline(repo, extra_secrets=extra_secrets)}",
@@ -108,6 +110,11 @@ def build_user_prompt(
     ]
     if history_line:
         lines.append(f"History: {sanitise_inline(history_line, extra_secrets=extra_secrets)}")
+    if env_hints:
+        hints_str = ", ".join(sanitise_inline(h, extra_secrets=extra_secrets) for h in env_hints)
+        lines.append(f"Environment hints: {hints_str}")
+    if test_summary:
+        lines.append(f"Test summary: {sanitise_inline(test_summary, extra_secrets=extra_secrets)}")
     lines.extend(
         [
             UNTRUSTED_LOG_START,
@@ -207,7 +214,9 @@ def build_mock_llm_payload(sent_log_text: str) -> dict[str, Any]:
     """Build a deterministic built-in fake LLM JSON response grounded in the log."""
     lines = [line.strip() for line in sent_log_text.splitlines() if line.strip()]
     evidence_candidates = [
-        line for line in lines if line.startswith("FAILED ") or line.startswith("E ")
+        line
+        for line in lines
+        if line.startswith(("FAILED ", "E ", "FAIL ", "Expected:", "Received:", "Tests:"))
     ]
     if not evidence_candidates:
         evidence_candidates = lines[-2:]
@@ -240,6 +249,8 @@ def run_diagnosis(
     max_input_chars: int = DEFAULT_LLM_MAX_INPUT_CHARS,
     retries_per_model: int = DEFAULT_LLM_RETRIES_PER_MODEL,
     mock_llm: bool = False,
+    env_hints: Sequence[str] | None = None,
+    test_summary: str | None = None,
     extra_secrets: Sequence[str] | None = None,
     session: requests.Session | None = None,
 ) -> DiagnosisOutcome:
@@ -256,6 +267,8 @@ def run_diagnosis(
         failed_jobs=failed_jobs,
         history_line=history_line,
         redacted_log_section=sent_log_section,
+        env_hints=env_hints,
+        test_summary=test_summary,
         extra_secrets=extra_secrets,
     )
 
@@ -309,6 +322,7 @@ def run_diagnosis(
         timeout_seconds=timeout_seconds,
         max_output_tokens=max_output_tokens,
         retries_per_model=retries_per_model,
+        enforce_free_models=True,
         validator=_validator,
         session=session,
     )
