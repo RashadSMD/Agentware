@@ -1,0 +1,16 @@
+
+name: Demo Risky Workflow
+
+on:
+  workflow_dispatch:
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read user-controlled input
+        env:
+          USER_INPUT: ${{ github.event.inputs.command }}
+        run: |
+          echo "Processing user input"
+          eval "$USER_INPUT"
