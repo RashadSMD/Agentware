@@ -1,4 +1,6 @@
 """Tiny sample calculator module for CI demonstration."""
+import agentware
+find agent 
 
 
 def add(a: float, b: float) -> float:
