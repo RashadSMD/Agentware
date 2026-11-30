@@ -1,6 +1,7 @@
 # Agentware — `build-agent` (Stages 1–4-lite)
 
-A read-only / propose-only GitHub Actions workflow agent built in Python 3.11 (`requests` and `pytest` only).
+A GitHub Actions workflow agent built in Python 3.11 (`requests` and `pytest` only).
+# Demo Video :
 
 # 15-Minute Quickstart for Judges
 
