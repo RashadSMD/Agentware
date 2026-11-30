@@ -1,12 +1,18 @@
 """Prompt construction, strict JSON validation, anti-hallucination check, and diagnosis flow."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import re
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 import requests
 
 from agent.audit import AuditLogger
+
+if TYPE_CHECKING:
+    from agent.kill import KillSwitch
+    from agent.monitor import LiveMonitor
 from agent.config import (
     DEFAULT_LLM_MAX_CALLS,
     DEFAULT_LLM_MAX_INPUT_CHARS,
@@ -253,6 +259,8 @@ def run_diagnosis(
     test_summary: str | None = None,
     extra_secrets: Sequence[str] | None = None,
     session: requests.Session | None = None,
+    kill_switch: KillSwitch | None = None,
+    monitor: LiveMonitor | None = None,
 ) -> DiagnosisOutcome:
     """Build prompts, invoke OpenRouter (or built-in mock), and validate the diagnosis."""
     sent_log_section = build_prompt_log_section(
@@ -273,6 +281,10 @@ def run_diagnosis(
     )
 
     if mock_llm:
+        if kill_switch is not None:
+            kill_switch.check("llm_attempt:mock-llm/local")
+        if monitor is not None:
+            monitor.step("llm_call", detail="model=mock-llm/local")
         mock_payload = build_mock_llm_payload(sent_log_section)
         diagnosis = validate_and_sanitise_diagnosis(
             mock_payload,
@@ -325,6 +337,8 @@ def run_diagnosis(
         enforce_free_models=True,
         validator=_validator,
         session=session,
+        kill_switch=kill_switch,
+        monitor=monitor,
     )
 
     if result.success and isinstance(result.validated, DiagnosisResult):

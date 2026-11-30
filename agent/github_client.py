@@ -1,11 +1,17 @@
 """Thin GitHub REST API client using requests with strict API call budget."""
 
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 import requests
 
 from agent.audit import AuditLogger
 from agent.config import DEFAULT_GITHUB_API_URL, DEFAULT_MAX_API_CALLS, DEFAULT_TIMEOUT_SECONDS
 from agent.policy import assert_allowed
+
+if TYPE_CHECKING:
+    from agent.kill import KillSwitch
+    from agent.monitor import LiveMonitor
 
 
 class ApiBudgetExceededError(RuntimeError):
@@ -23,6 +29,8 @@ class GitHubClient:
         max_api_calls: int = DEFAULT_MAX_API_CALLS,
         timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
         session: requests.Session | None = None,
+        kill_switch: KillSwitch | None = None,
+        monitor: LiveMonitor | None = None,
     ) -> None:
         self.token = token
         self.audit = audit
@@ -31,6 +39,8 @@ class GitHubClient:
         self.timeout_seconds = timeout_seconds
         self.api_calls = 0
         self.session = session or requests.Session()
+        self.kill_switch = kill_switch
+        self.monitor = monitor
 
     def _headers(self) -> dict[str, str]:
         """Build standard GitHub REST API request headers."""
@@ -54,27 +64,63 @@ class GitHubClient:
         allow_redirects: bool = True,
     ) -> requests.Response:
         """Execute a budgeted GitHub REST API request and log method + path."""
+        step_name = f"github_api:{method.upper()}:{path}"
+        if self.kill_switch is not None:
+            self.kill_switch.check(step_name)
+
         if self.api_calls >= self.max_api_calls:
             raise ApiBudgetExceededError(
                 f"API call budget exceeded ({self.max_api_calls} calls maximum)."
             )
 
         self.api_calls += 1
+        if self.monitor is not None:
+            self.monitor.api_calls = self.api_calls
         self.audit.log("api_call", method=method.upper(), path=path)
 
         url = f"{self.api_url}{path}"
-        response = self.session.request(
-            method=method.upper(),
-            url=url,
-            headers=self._headers(),
-            params=params,
-            json=json_body,
-            stream=stream,
-            allow_redirects=allow_redirects,
-            timeout=self.timeout_seconds,
-        )
+
+        def _do_request() -> requests.Response:
+            return self.session.request(
+                method=method.upper(),
+                url=url,
+                headers=self._headers(),
+                params=params,
+                json=json_body,
+                stream=stream,
+                allow_redirects=allow_redirects,
+                timeout=self.timeout_seconds,
+            )
+
+        if self.kill_switch is not None:
+            response = self.kill_switch.run_cancellable(step_name, _do_request)
+        else:
+            response = _do_request()
         response.raise_for_status()
         return response
+
+    def has_remote_stop_file(self, repo: str, ref: str = "main") -> bool:
+        """Check GitHub contents API for .agent-stop on ref (404 means not stopped)."""
+        if not repo or self.api_calls >= self.max_api_calls:
+            return False
+        path = f"/repos/{repo}/contents/.agent-stop"
+        self.api_calls += 1
+        if self.monitor is not None:
+            self.monitor.api_calls = self.api_calls
+        self.audit.log("api_call", method="GET", path=path)
+        try:
+            response = self.session.request(
+                method="GET",
+                url=f"{self.api_url}{path}",
+                headers=self._headers(),
+                params={"ref": ref},
+                timeout=self.timeout_seconds,
+            )
+            if response.status_code == 404:
+                return False
+            return response.status_code == 200
+        except requests.RequestException:
+            return False
 
     def get_prs_for_commit(self, repo: str, sha: str) -> list[dict[str, Any]]:
         """List pull requests associated with a commit SHA."""
@@ -168,6 +214,8 @@ class GitHubClient:
 
     def create_pr_comment(self, repo: str, pr_number: int, body: str) -> dict[str, Any]:
         """Create a new comment on a pull request (policy-checked)."""
+        if self.kill_switch is not None:
+            self.kill_switch.check("before_comment_write")
         assert_allowed("comment", audit=self.audit)
         path = f"/repos/{repo}/issues/{pr_number}/comments"
         response = self._request("POST", path, json_body={"body": body})
@@ -176,6 +224,8 @@ class GitHubClient:
 
     def update_pr_comment(self, repo: str, comment_id: int, body: str) -> dict[str, Any]:
         """Update an existing pull request comment by ID (policy-checked)."""
+        if self.kill_switch is not None:
+            self.kill_switch.check("before_comment_write")
         assert_allowed("comment", audit=self.audit)
         path = f"/repos/{repo}/issues/comments/{comment_id}"
         response = self._request("PATCH", path, json_body={"body": body})
@@ -186,6 +236,8 @@ class GitHubClient:
         self, repo: str, issue_number: int, labels: list[str]
     ) -> list[dict[str, Any]]:
         """Add labels to a pull request or issue (policy-checked)."""
+        if self.kill_switch is not None:
+            self.kill_switch.check("before_label_write")
         assert_allowed("label", audit=self.audit)
         path = f"/repos/{repo}/issues/{issue_number}/labels"
         response = self._request("POST", path, json_body={"labels": list(labels)})

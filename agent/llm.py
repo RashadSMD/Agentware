@@ -1,14 +1,20 @@
 """OpenRouter LLM client with model fallback chain, retries, and strict budgeting."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import json
 import re
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 import requests
 
 from agent.audit import AuditLogger
 from agent.policy import filter_allowed_models
+
+if TYPE_CHECKING:
+    from agent.kill import KillSwitch
+    from agent.monitor import LiveMonitor
 from agent.config import (
     DEFAULT_LLM_MAX_CALLS,
     DEFAULT_LLM_MAX_OUTPUT_TOKENS,
@@ -133,6 +139,8 @@ def call_llm(
     validator: Callable[[dict[str, Any]], Any] | None = None,
     session: requests.Session | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    kill_switch: KillSwitch | None = None,
+    monitor: LiveMonitor | None = None,
 ) -> LLMResult:
     """Call OpenRouter models in priority order with fallback, validation, and audit logging."""
     if not api_key:
@@ -190,7 +198,12 @@ def call_llm(
                 last_reason = "llm_budget_exceeded"
                 break
 
+            if kill_switch is not None:
+                kill_switch.check(f"llm_attempt:{model}")
+
             total_calls += 1
+            if monitor is not None:
+                monitor.step("llm_call", detail=f"model={model}", llm_calls=total_calls)
             start_time = time.monotonic()
             status_code: int | None = None
             prompt_tokens: int | None = None
@@ -208,12 +221,18 @@ def call_llm(
             }
 
             try:
-                response = post_fn(
-                    api_url,
-                    headers=headers,
-                    json=body,
-                    timeout=timeout_seconds,
-                )
+                def _do_post() -> requests.Response:
+                    return post_fn(
+                        api_url,
+                        headers=headers,
+                        json=body,
+                        timeout=timeout_seconds,
+                    )
+
+                if kill_switch is not None:
+                    response = kill_switch.run_cancellable(f"llm_call:{model}", _do_post)
+                else:
+                    response = _do_post()
                 status_code = response.status_code
                 latency_ms = int((time.monotonic() - start_time) * 1000)
 
@@ -260,8 +279,13 @@ def call_llm(
                         and total_calls < max_calls
                     ):
                         retries_used += 1
+                        if kill_switch is not None:
+                            kill_switch.check(f"llm_retry_sleep:{model}")
                         if retry_after > 0:
-                            sleep_fn(retry_after)
+                            if kill_switch is not None and sleep_fn is time.sleep:
+                                kill_switch.sleep(retry_after, step=f"llm_retry_sleep:{model}")
+                            else:
+                                sleep_fn(retry_after)
                         continue
                     break
 

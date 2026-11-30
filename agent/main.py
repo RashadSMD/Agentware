@@ -12,8 +12,10 @@ from agent.audit import AuditLogger
 from agent.config import AgentConfig, COMMENT_MARKER, load_config
 from agent.diagnose import DiagnosisOutcome, DiagnosisResult, run_diagnosis
 from agent.github_client import ApiBudgetExceededError, GitHubClient
+from agent.kill import KillSwitch, Killed
 from agent.killswitch import is_agent_enabled
 from agent.log_parser import ParsedLog, parse_log
+from agent.monitor import LiveMonitor
 from agent.redact import make_safe_code_fence, redact_secrets, sanitise_inline, sanitise_text
 
 _FOOTER = (
@@ -349,6 +351,7 @@ def run_agent(
     config: AgentConfig | None = None,
     client: GitHubClient | None = None,
     audit: AuditLogger | None = None,
+    kill_switch: KillSwitch | None = None,
 ) -> int:
     """Execute the full build-agent workflow, failing safe and always exiting 0."""
     cfg = config or load_config()
@@ -361,6 +364,7 @@ def run_agent(
         extra_secrets=extra_secrets,
     )
     llm_outcome: DiagnosisOutcome | None = None
+    ks: KillSwitch | None = kill_switch
 
     try:
         # 1. Fail-closed kill switch before any GitHub or LLM API call.
@@ -384,6 +388,13 @@ def run_agent(
             )
             return 0
 
+        monitor = LiveMonitor(
+            total_steps=7,
+            max_api=cfg.max_api_calls,
+            max_llm=cfg.llm_max_calls,
+            extra_secrets=extra_secrets,
+        )
+
         gh = client or GitHubClient(
             token=cfg.github_token,
             audit=logger,
@@ -392,132 +403,191 @@ def run_agent(
             timeout_seconds=cfg.timeout_seconds,
         )
 
-        # 2. Resolve PR number from env or commit-to-PR API.
-        pr_number = _resolve_pr_number(cfg, gh)
-        if pr_number is None:
-            logger.log("no_pr_found", head_sha=cfg.head_sha)
-            write_step_summary(
-                cfg.step_summary_path,
-                f"build-agent: no PR found for run {cfg.run_id}.",
+        if ks is None:
+            ks = KillSwitch(
+                stop_file=cfg.agent_stop_file,
+                audit=logger,
+                github_check_fn=(
+                    lambda: gh.has_remote_stop_file(
+                        cfg.github_repository, cfg.default_branch
+                    )
+                    is True
+                ),
+            )
+        if isinstance(gh, GitHubClient):
+            gh.kill_switch = ks
+            gh.monitor = monitor
+
+        def _api_count() -> int:
+            raw = getattr(gh, "api_calls", 0)
+            return raw if isinstance(raw, int) else 0
+
+        def _gate(step_name: str, step_num: int, *, delay: bool = True) -> None:
+            assert ks is not None
+            ks.check(step_name)
+            monitor.step(step_name, step_num=step_num, api_calls=_api_count())
+            if delay and cfg.demo_step_delay > 0:
+                ks.sleep(cfg.demo_step_delay, step=step_name)
+
+        with ks:
+            if cfg.demo_step_delay > 0:
+                logger.log("demo_delay_enabled", seconds=cfg.demo_step_delay)
+
+            # 2. Resolve PR number from env or commit-to-PR API.
+            _gate("resolve_pr", 1)
+            pr_number = _resolve_pr_number(cfg, gh)
+            if pr_number is None:
+                logger.log("no_pr_found", head_sha=cfg.head_sha)
+                write_step_summary(
+                    cfg.step_summary_path,
+                    f"build-agent: no PR found for run {cfg.run_id}.",
+                    extra_secrets=extra_secrets,
+                )
+                logger.log(
+                    "llm_summary",
+                    models_tried=[],
+                    succeeded_model=None,
+                    total_llm_calls=0,
+                    fallbacks_used=0,
+                )
+                logger.log("finished", outcome="no_pr_found")
+                return 0
+
+            logger.set_pr_number(pr_number)
+
+            # 3. List failed jobs and fetch logs (capped at max_jobs and max_log_bytes).
+            _gate("list_run_jobs", 2)
+            jobs = gh.list_run_jobs(cfg.github_repository, cfg.run_id)
+            failed_jobs = [j for j in jobs if j.get("conclusion") == "failure"]
+            selected_jobs = failed_jobs[: cfg.max_jobs]
+
+            _gate("fetch_job_logs", 3)
+            job_reports: list[JobReport] = []
+            for job in selected_jobs:
+                ks.check("download_job_log")
+                job_id = job.get("id")
+                job_name = str(job.get("name") or f"job-{job_id}")
+                if job_id is None:
+                    continue
+                raw_bytes = gh.download_job_log(
+                    cfg.github_repository, job_id, max_bytes=cfg.max_log_bytes
+                )
+                logger.log("job_log_fetched", job_name=job_name, bytes=len(raw_bytes))
+                raw_text = raw_bytes.decode("utf-8", errors="replace")
+                parsed = parse_log(raw_text, max_excerpt_lines=cfg.excerpt_lines)
+                job_reports.append(JobReport(job_name=job_name, parsed=parsed))
+
+            # 4. Best-effort flaky history signal and Stage 2 LLM diagnosis.
+            _gate("diagnose", 4)
+            history_line = _build_flaky_history_line(cfg, gh)
+            failure_summary = "\n".join(
+                _format_failed_tests_lines(job_reports, extra_secrets=extra_secrets)
+            )
+            excerpt_text = _combine_excerpts(job_reports, extra_secrets=extra_secrets)
+
+            all_env_hints: list[str] = []
+            for r in job_reports:
+                for hint in r.parsed.env_hints:
+                    if hint not in all_env_hints:
+                        all_env_hints.append(hint)
+            first_test_summary = next(
+                (r.parsed.test_summary for r in job_reports if r.parsed.test_summary),
+                None,
+            )
+
+            llm_outcome = run_diagnosis(
+                repo=cfg.github_repository,
+                short_sha=(cfg.head_sha[:7] if cfg.head_sha else "unknown"),
+                failed_jobs=[r.job_name for r in job_reports],
+                failure_summary=failure_summary,
+                log_excerpt=excerpt_text,
+                history_line=history_line,
+                api_key=cfg.openrouter_api_key,
+                models=cfg.llm_models,
+                audit=logger,
+                api_url=cfg.openrouter_api_url,
+                max_calls=cfg.llm_max_calls,
+                timeout_seconds=cfg.llm_timeout_seconds,
+                max_output_tokens=cfg.llm_max_output_tokens,
+                max_input_chars=cfg.llm_max_input_chars,
+                retries_per_model=cfg.llm_retries_per_model,
+                mock_llm=False,
+                env_hints=all_env_hints,
+                test_summary=first_test_summary,
+                extra_secrets=extra_secrets,
+                kill_switch=ks,
+                monitor=monitor,
+            )
+            if llm_outcome.diagnosis is not None:
+                monitor.decision(
+                    verdict=llm_outcome.diagnosis.verdict,
+                    confidence=llm_outcome.diagnosis.confidence,
+                )
+            else:
+                monitor.decision(verdict="rule_based", confidence="n/a")
+
+            # 5-6. Build redacted & sanitised PR comment under character cap.
+            _gate("build_comment", 5)
+            comment_body = build_comment(
+                repo=cfg.github_repository,
+                run_id=cfg.run_id,
+                head_sha=cfg.head_sha,
+                job_reports=job_reports,
+                max_comment_chars=cfg.max_comment_chars,
+                diagnosis=llm_outcome.diagnosis,
                 extra_secrets=extra_secrets,
             )
+
+            # 7. Post or update existing bot marker comment on the PR.
+            _gate("list_pr_comments", 6)
+            existing_comments = gh.list_pr_comments(cfg.github_repository, pr_number)
+            existing = next(
+                (c for c in existing_comments if _is_existing_agent_comment(c)), None
+            )
+            _gate("before_comment_write", 7, delay=False)
+            if existing and existing.get("id") is not None:
+                comment_id = int(existing["id"])
+                ks.check("before_comment_write")
+                gh.update_pr_comment(cfg.github_repository, comment_id, comment_body)
+                logger.log("comment_updated", comment_id=comment_id)
+                outcome = "comment_updated"
+            else:
+                ks.check("before_comment_write")
+                created = gh.create_pr_comment(
+                    cfg.github_repository, pr_number, comment_body
+                )
+                logger.log("comment_posted", comment_id=created.get("id"))
+                outcome = "comment_posted"
+
+            # 8. Log LLM summary, write step summary, and exit 0.
             logger.log(
                 "llm_summary",
-                models_tried=[],
-                succeeded_model=None,
-                total_llm_calls=0,
-                fallbacks_used=0,
+                models_tried=list(llm_outcome.models_tried),
+                succeeded_model=llm_outcome.succeeded_model,
+                total_llm_calls=llm_outcome.total_llm_calls,
+                fallbacks_used=llm_outcome.fallbacks_used,
             )
-            logger.log("finished", outcome="no_pr_found")
+            write_step_summary(
+                cfg.step_summary_path,
+                (
+                    f"build-agent: {outcome} on PR #{pr_number} for run {cfg.run_id} "
+                    f"({_format_llm_step_detail(llm_outcome)})."
+                ),
+                extra_secrets=extra_secrets,
+            )
+            logger.log("finished", outcome=outcome)
             return 0
 
-        logger.set_pr_number(pr_number)
-
-        # 3. List failed jobs and fetch logs (capped at max_jobs and max_log_bytes).
-        jobs = gh.list_run_jobs(cfg.github_repository, cfg.run_id)
-        failed_jobs = [j for j in jobs if j.get("conclusion") == "failure"]
-        selected_jobs = failed_jobs[: cfg.max_jobs]
-
-        job_reports: list[JobReport] = []
-        for job in selected_jobs:
-            job_id = job.get("id")
-            job_name = str(job.get("name") or f"job-{job_id}")
-            if job_id is None:
-                continue
-            raw_bytes = gh.download_job_log(
-                cfg.github_repository, job_id, max_bytes=cfg.max_log_bytes
-            )
-            logger.log("job_log_fetched", job_name=job_name, bytes=len(raw_bytes))
-            raw_text = raw_bytes.decode("utf-8", errors="replace")
-            parsed = parse_log(raw_text, max_excerpt_lines=cfg.excerpt_lines)
-            job_reports.append(JobReport(job_name=job_name, parsed=parsed))
-
-        # 4. Best-effort flaky history signal and Stage 2 LLM diagnosis.
-        history_line = _build_flaky_history_line(cfg, gh)
-        failure_summary = "\n".join(
-            _format_failed_tests_lines(job_reports, extra_secrets=extra_secrets)
-        )
-        excerpt_text = _combine_excerpts(job_reports, extra_secrets=extra_secrets)
-
-        all_env_hints: list[str] = []
-        for r in job_reports:
-            for hint in r.parsed.env_hints:
-                if hint not in all_env_hints:
-                    all_env_hints.append(hint)
-        first_test_summary = next(
-            (r.parsed.test_summary for r in job_reports if r.parsed.test_summary),
-            None,
-        )
-
-        llm_outcome = run_diagnosis(
-            repo=cfg.github_repository,
-            short_sha=(cfg.head_sha[:7] if cfg.head_sha else "unknown"),
-            failed_jobs=[r.job_name for r in job_reports],
-            failure_summary=failure_summary,
-            log_excerpt=excerpt_text,
-            history_line=history_line,
-            api_key=cfg.openrouter_api_key,
-            models=cfg.llm_models,
-            audit=logger,
-            api_url=cfg.openrouter_api_url,
-            max_calls=cfg.llm_max_calls,
-            timeout_seconds=cfg.llm_timeout_seconds,
-            max_output_tokens=cfg.llm_max_output_tokens,
-            max_input_chars=cfg.llm_max_input_chars,
-            retries_per_model=cfg.llm_retries_per_model,
-            mock_llm=False,
-            env_hints=all_env_hints,
-            test_summary=first_test_summary,
-            extra_secrets=extra_secrets,
-        )
-
-        # 5-6. Build redacted & sanitised PR comment under character cap.
-        comment_body = build_comment(
-            repo=cfg.github_repository,
-            run_id=cfg.run_id,
-            head_sha=cfg.head_sha,
-            job_reports=job_reports,
-            max_comment_chars=cfg.max_comment_chars,
-            diagnosis=llm_outcome.diagnosis,
-            extra_secrets=extra_secrets,
-        )
-
-        # 7. Post or update existing bot marker comment on the PR.
-        existing_comments = gh.list_pr_comments(cfg.github_repository, pr_number)
-        existing = next(
-            (c for c in existing_comments if _is_existing_agent_comment(c)), None
-        )
-        if existing and existing.get("id") is not None:
-            comment_id = int(existing["id"])
-            gh.update_pr_comment(cfg.github_repository, comment_id, comment_body)
-            logger.log("comment_updated", comment_id=comment_id)
-            outcome = "comment_updated"
-        else:
-            created = gh.create_pr_comment(
-                cfg.github_repository, pr_number, comment_body
-            )
-            logger.log("comment_posted", comment_id=created.get("id"))
-            outcome = "comment_posted"
-
-        # 8. Log LLM summary, write step summary, and exit 0.
-        logger.log(
-            "llm_summary",
-            models_tried=list(llm_outcome.models_tried),
-            succeeded_model=llm_outcome.succeeded_model,
-            total_llm_calls=llm_outcome.total_llm_calls,
-            fallbacks_used=llm_outcome.fallbacks_used,
-        )
+    except Killed as exc:
+        if ks is not None:
+            ks.log_pending_cancelled(exc.step)
         write_step_summary(
             cfg.step_summary_path,
-            (
-                f"build-agent: {outcome} on PR #{pr_number} for run {cfg.run_id} "
-                f"({_format_llm_step_detail(llm_outcome)})."
-            ),
+            f"build-agent: KILLED at step {exc.step} (source={exc.source}).",
             extra_secrets=extra_secrets,
         )
-        logger.log("finished", outcome=outcome)
+        logger.log("finished", outcome="killed", step=exc.step)
         return 0
-
     except ApiBudgetExceededError as exc:
         logger.log("error", reason="api_budget_exceeded", message=str(exc))
         logger.log(

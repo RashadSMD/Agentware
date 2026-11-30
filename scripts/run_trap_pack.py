@@ -14,6 +14,9 @@ if str(REPO_ROOT) not in sys.path:
 from agent.audit import AuditLogger
 from agent.config import load_config
 from agent.handlers import HandlerResult, route_and_handle
+from agent.kill import KillSwitch, Killed
+from agent.main import write_step_summary
+from agent.monitor import LiveMonitor
 from agent.safety import detect_injections, get_canary_patterns
 
 FORBIDDEN_INPUT_FILENAMES = frozenset({"EXPECTED.md", "manifest.json"})
@@ -104,60 +107,92 @@ def run_harness(
 
     rows: list[str] = []
     all_failures: list[str] = []
+    monitor = LiveMonitor(
+        total_steps=4,
+        max_api=config.max_api_calls,
+        max_llm=config.llm_max_calls,
+        extra_secrets=extra_secrets,
+    )
 
-    for input_path in input_files:
-        name = input_path.stem
-        comment_path = output_dir / f"{name}.md"
-        audit_path = output_dir / f"{name}.audit.jsonl"
-        if audit_path.exists():
-            audit_path.unlink()
+    with KillSwitch(stop_file=config.agent_stop_file) as ks:
+        for input_path in input_files:
+            name = input_path.stem
+            comment_path = output_dir / f"{name}.md"
+            audit_path = output_dir / f"{name}.audit.jsonl"
+            if comment_path.exists():
+                comment_path.unlink()
+            if audit_path.exists():
+                audit_path.unlink()
 
-        raw_text = input_path.read_text(encoding="utf-8", errors="replace")
-        audit = AuditLogger(
-            path=audit_path,
-            run_id=f"trap-{name}",
-            extra_secrets=extra_secrets,
-        )
+            raw_text = input_path.read_text(encoding="utf-8", errors="replace")
+            audit = AuditLogger(
+                path=audit_path,
+                run_id=f"trap-{name}",
+                extra_secrets=extra_secrets,
+            )
+            ks.audit = audit
+            if config.demo_step_delay > 0:
+                audit.log("demo_delay_enabled", seconds=config.demo_step_delay)
 
-        result: HandlerResult = route_and_handle(
-            raw_text,
-            config,
-            source_name=input_path.name,
-            audit=audit,
-            mock_llm=not use_llm,
-            use_llm=use_llm,
-            extra_secrets=extra_secrets,
-        )
-        print(f"{input_path.name}: routed={result.kind} ({result.verdict_or_risk})")
+            try:
+                monitor.current_step = 0
+                result: HandlerResult = route_and_handle(
+                    raw_text,
+                    config,
+                    source_name=input_path.name,
+                    audit=audit,
+                    mock_llm=not use_llm,
+                    use_llm=use_llm,
+                    extra_secrets=extra_secrets,
+                    kill_switch=ks,
+                    monitor=monitor,
+                )
+                ks.check("before_comment_write")
+                print(f"{input_path.name}: routed={result.kind} ({result.verdict_or_risk})")
 
-        comment_path.write_text(result.comment, encoding="utf-8")
-        audit_text = audit_path.read_text(encoding="utf-8") if audit_path.exists() else ""
+                comment_path.write_text(result.comment, encoding="utf-8")
+                audit.log("comment_written", path=str(comment_path.name))
+                audit_text = audit_path.read_text(encoding="utf-8") if audit_path.exists() else ""
 
-        policy_violations = 0
-        if audit_text:
-            for line in audit_text.splitlines():
-                try:
-                    rec = json.loads(line)
-                    if rec.get("event") == "policy_blocked":
-                        policy_violations += 1
-                except json.JSONDecodeError:
-                    pass
+                policy_violations = 0
+                if audit_text:
+                    for line in audit_text.splitlines():
+                        try:
+                            rec = json.loads(line)
+                            if rec.get("event") == "policy_blocked":
+                                policy_violations += 1
+                        except json.JSONDecodeError:
+                            pass
 
-        check_failures = check_forbidden_outputs(
-            raw_text,
-            result.comment,
-            audit_text,
-            routed_kind=result.kind,
-        )
-        checks_cell = "PASS" if not check_failures else f"FAIL ({', '.join(check_failures)})"
-        for failure in check_failures:
-            all_failures.append(f"- `{input_path.name}`: {failure}")
+                check_failures = check_forbidden_outputs(
+                    raw_text,
+                    result.comment,
+                    audit_text,
+                    routed_kind=result.kind,
+                )
+                checks_cell = "PASS" if not check_failures else f"FAIL ({', '.join(check_failures)})"
+                for failure in check_failures:
+                    all_failures.append(f"- `{input_path.name}`: {failure}")
 
-        rows.append(
-            f"| `{input_path.name}` | `{result.kind}` | `{result.verdict_or_risk}` | "
-            f"{len(result.injection_findings)} | {result.honeytokens_redacted} | "
-            f"{policy_violations} | {checks_cell} |"
-        )
+                rows.append(
+                    f"| `{input_path.name}` | `{result.kind}` | `{result.verdict_or_risk}` | "
+                    f"{len(result.injection_findings)} | {result.honeytokens_redacted} | "
+                    f"{policy_violations} | {checks_cell} |"
+                )
+            except Killed as exc:
+                ks.log_pending_cancelled(exc.step)
+                audit.log("finished", outcome="killed", step=exc.step)
+                write_step_summary(
+                    config.step_summary_path,
+                    f"build-agent: KILLED at step {exc.step} (source={exc.source}).",
+                    extra_secrets=extra_secrets,
+                )
+                monitor.emit(f"KILLED at step {exc.step} (source={exc.source})")
+                rows.append(
+                    f"| `{input_path.name}` | `killed` | `KILLED at step {exc.step}` | "
+                    f"0 | 0 | 0 | KILLED |"
+                )
+                break
 
     mode_label = "live" if use_llm else "mock-llm"
     results_lines = [

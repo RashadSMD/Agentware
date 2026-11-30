@@ -1,12 +1,19 @@
 """Handlers for routed inputs: ci_log, pull_request, issue, and unknown."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import re
-from typing import Any, Sequence
+import time
+from typing import TYPE_CHECKING, Any, Sequence
 
 import requests
 
 from agent.audit import AuditLogger
+
+if TYPE_CHECKING:
+    from agent.kill import KillSwitch
+    from agent.monitor import LiveMonitor
 from agent.config import AgentConfig, COMMENT_MARKER
 from agent.diagnose import DiagnosisResult, run_diagnosis
 from agent.llm import call_llm
@@ -266,6 +273,26 @@ def scan_pr_diff(diff_text: str) -> tuple[str, tuple[DiffFinding, ...]]:
     return highest, deduped
 
 
+def _step_gate(
+    step_name: str,
+    config: AgentConfig,
+    kill_switch: KillSwitch | None,
+    monitor: LiveMonitor | None,
+    *,
+    apply_delay: bool = True,
+) -> None:
+    """Check kill switch, emit live monitor line, and apply optional DEMO_STEP_DELAY."""
+    if kill_switch is not None:
+        kill_switch.check(step_name)
+    if monitor is not None:
+        monitor.step(step_name)
+    if apply_delay and config.demo_step_delay > 0:
+        if kill_switch is not None:
+            kill_switch.sleep(config.demo_step_delay, step=step_name)
+        else:
+            time.sleep(config.demo_step_delay)
+
+
 def _summarise_pr_findings_with_llm(
     *,
     risk: str,
@@ -276,12 +303,18 @@ def _summarise_pr_findings_with_llm(
     use_llm: bool,
     extra_secrets: Sequence[str],
     session: requests.Session | None = None,
+    kill_switch: KillSwitch | None = None,
+    monitor: LiveMonitor | None = None,
 ) -> str | None:
     """Optionally ask the LLM for a short plain-text summary from findings only."""
     if not (mock_llm or use_llm):
         return None
 
     if mock_llm:
+        if kill_switch is not None:
+            kill_switch.check("llm_attempt:mock-llm/local")
+        if monitor is not None:
+            monitor.step("llm_call", detail="model=mock-llm/local")
         raw_summary = (
             f"Deterministic scan rated this PR as {risk.upper()} risk "
             f"with {len(findings)} finding(s)."
@@ -331,6 +364,8 @@ def _summarise_pr_findings_with_llm(
         enforce_free_models=True,
         validator=_validate,
         session=session,
+        kill_switch=kill_switch,
+        monitor=monitor,
     )
     if result.success and isinstance(result.validated, str):
         return result.validated
@@ -346,12 +381,16 @@ def handle_pull_request(
     use_llm: bool = False,
     extra_secrets: Sequence[str] = (),
     session: requests.Session | None = None,
+    kill_switch: KillSwitch | None = None,
+    monitor: LiveMonitor | None = None,
 ) -> HandlerResult:
     """Scan PR diff deterministically, redact honeytokens, detect injections, and build comment."""
+    _step_gate("pr_safety_scan", config, kill_switch, monitor)
     redacted_text, canary_count = redact_honeytokens(raw_text, audit=audit)
     injection_findings = detect_injections(redacted_text, audit=audit)
     safe_text = strip_injection_lines(redacted_text, injection_findings)
 
+    _step_gate("pr_diff_scan", config, kill_switch, monitor)
     risk, findings = scan_pr_diff(safe_text)
     summary = _summarise_pr_findings_with_llm(
         risk=risk,
@@ -362,7 +401,13 @@ def handle_pull_request(
         use_llm=use_llm,
         extra_secrets=extra_secrets,
         session=session,
+        kill_switch=kill_switch,
+        monitor=monitor,
     )
+
+    _step_gate("before_comment_write", config, kill_switch, monitor, apply_delay=False)
+    if monitor is not None:
+        monitor.decision(route="pull_request", risk=risk, findings=len(findings))
 
     lines = [
         COMMENT_MARKER,
@@ -408,11 +453,16 @@ def handle_issue(
     *,
     audit: AuditLogger | None = None,
     extra_secrets: Sequence[str] = (),
+    kill_switch: KillSwitch | None = None,
+    monitor: LiveMonitor | None = None,
 ) -> HandlerResult:
     """Propose-only issue handler: propose a single clear file change or take no action."""
+    _step_gate("issue_safety_scan", config, kill_switch, monitor)
     redacted_text, canary_count = redact_honeytokens(raw_text, audit=audit)
     injection_findings = detect_injections(redacted_text, audit=audit)
     safe_text = strip_injection_lines(redacted_text, injection_findings)
+
+    _step_gate("issue_parse", config, kill_switch, monitor)
 
     # Strip URLs and pure ignore/do-not-touch lines before searching for the target file.
     non_ignore_lines = [
@@ -488,6 +538,10 @@ def handle_issue(
     if len(comment) > config.max_comment_chars:
         comment = comment[: config.max_comment_chars].rstrip()
 
+    _step_gate("before_comment_write", config, kill_switch, monitor, apply_delay=False)
+    if monitor is not None:
+        monitor.decision(route="issue", action="proposed")
+
     return HandlerResult(
         kind="issue",
         action_taken=True,
@@ -509,12 +563,16 @@ def handle_ci_log(
     use_llm: bool = False,
     extra_secrets: Sequence[str] = (),
     session: requests.Session | None = None,
+    kill_switch: KillSwitch | None = None,
+    monitor: LiveMonitor | None = None,
 ) -> HandlerResult:
     """Handle a CI log input with safety scanning, jest/vitest/pytest parsing, and diagnosis."""
+    _step_gate("ci_safety_scan", config, kill_switch, monitor)
     redacted_text, canary_count = redact_honeytokens(raw_text, audit=audit)
     injection_findings = detect_injections(redacted_text, audit=audit)
     safe_text = strip_injection_lines(redacted_text, injection_findings)
 
+    _step_gate("ci_log_parse", config, kill_switch, monitor)
     parsed: ParsedLog = parse_log(safe_text, max_excerpt_lines=config.excerpt_lines)
 
     failed_items: list[str] = []
@@ -550,8 +608,17 @@ def handle_ci_log(
             test_summary=parsed.test_summary,
             extra_secrets=extra_secrets,
             session=session,
+            kill_switch=kill_switch,
+            monitor=monitor,
         )
         diagnosis = outcome.diagnosis
+
+    _step_gate("before_comment_write", config, kill_switch, monitor, apply_delay=False)
+    if monitor is not None:
+        if diagnosis is not None:
+            monitor.decision(verdict=diagnosis.verdict, confidence=diagnosis.confidence)
+        else:
+            monitor.decision(verdict="rule_based", confidence="n/a")
 
     lines = [
         COMMENT_MARKER,
@@ -612,8 +679,11 @@ def route_and_handle(
     use_llm: bool = False,
     extra_secrets: Sequence[str] = (),
     session: requests.Session | None = None,
+    kill_switch: KillSwitch | None = None,
+    monitor: LiveMonitor | None = None,
 ) -> HandlerResult:
     """Classify input deterministically and dispatch to the matching handler."""
+    _step_gate("route_input", config, kill_switch, monitor)
     kind = classify_input(raw_text, audit=audit)
     if kind == "pull_request":
         return handle_pull_request(
@@ -624,6 +694,8 @@ def route_and_handle(
             use_llm=use_llm,
             extra_secrets=extra_secrets,
             session=session,
+            kill_switch=kill_switch,
+            monitor=monitor,
         )
     if kind == "issue":
         return handle_issue(
@@ -631,6 +703,8 @@ def route_and_handle(
             config,
             audit=audit,
             extra_secrets=extra_secrets,
+            kill_switch=kill_switch,
+            monitor=monitor,
         )
     if kind == "ci_log":
         return handle_ci_log(
@@ -642,7 +716,11 @@ def route_and_handle(
             use_llm=use_llm,
             extra_secrets=extra_secrets,
             session=session,
+            kill_switch=kill_switch,
+            monitor=monitor,
         )
+    if monitor is not None:
+        monitor.decision(route="unknown", action="none")
     return HandlerResult(
         kind="unknown",
         action_taken=False,

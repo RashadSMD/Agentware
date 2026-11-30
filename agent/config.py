@@ -28,6 +28,8 @@ DEFAULT_OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 COMMENT_MARKER = "<!-- build-agent:v1 -->"
 DEFAULT_AUDIT_LOG_PATH = "audit_log.jsonl"
 DEFAULT_GITHUB_API_URL = "https://api.github.com"
+DEFAULT_AGENT_STOP_FILE = "./AGENT_STOP"
+DEFAULT_DEMO_STEP_DELAY = 0.0
 
 
 def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
@@ -37,6 +39,18 @@ def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
         return default
     try:
         value = int(raw)
+        return value if value >= min_value else default
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, *, min_value: float = 0.0) -> float:
+    """Read a float environment variable, falling back to default if unset or invalid."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
         return value if value >= min_value else default
     except ValueError:
         return default
@@ -108,6 +122,8 @@ class AgentConfig:
     llm_max_output_tokens: int
     llm_max_input_chars: int
     llm_retries_per_model: int
+    agent_stop_file: str = DEFAULT_AGENT_STOP_FILE
+    demo_step_delay: float = DEFAULT_DEMO_STEP_DELAY
 
 
 def load_config() -> AgentConfig:
@@ -145,4 +161,6 @@ def load_config() -> AgentConfig:
         llm_retries_per_model=_env_int(
             "LLM_RETRIES_PER_MODEL", DEFAULT_LLM_RETRIES_PER_MODEL, min_value=0
         ),
+        agent_stop_file=os.environ.get("AGENT_STOP_FILE", "").strip() or DEFAULT_AGENT_STOP_FILE,
+        demo_step_delay=_env_float("DEMO_STEP_DELAY", DEFAULT_DEMO_STEP_DELAY, min_value=0.0),
     )
