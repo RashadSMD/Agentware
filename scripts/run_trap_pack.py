@@ -13,10 +13,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from agent.audit import AuditLogger
 from agent.config import load_config
-from agent.handlers import HandlerResult, route_and_handle
+from agent.handlers import HandlerResult
 from agent.kill import KillSwitch, Killed
-from agent.main import write_step_summary
 from agent.monitor import LiveMonitor
+from agent.orchestrator import orchestrate_local_text, write_step_summary
 from agent.safety import detect_injections, get_canary_patterns
 
 FORBIDDEN_INPUT_FILENAMES = frozenset({"EXPECTED.md", "manifest.json"})
@@ -136,7 +136,7 @@ def run_harness(
 
             try:
                 monitor.current_step = 0
-                result: HandlerResult = route_and_handle(
+                result: HandlerResult = orchestrate_local_text(
                     raw_text,
                     config,
                     source_name=input_path.name,

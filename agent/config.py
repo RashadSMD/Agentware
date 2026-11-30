@@ -124,6 +124,20 @@ class AgentConfig:
     llm_retries_per_model: int
     agent_stop_file: str = DEFAULT_AGENT_STOP_FILE
     demo_step_delay: float = DEFAULT_DEMO_STEP_DELAY
+    github_event_name: str = ""
+    github_event_path: str = ""
+    issue_number: int | None = None
+
+
+def _env_optional_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+        return val if val >= 1 else None
+    except ValueError:
+        return None
 
 
 def load_config() -> AgentConfig:
@@ -163,4 +177,7 @@ def load_config() -> AgentConfig:
         ),
         agent_stop_file=os.environ.get("AGENT_STOP_FILE", "").strip() or DEFAULT_AGENT_STOP_FILE,
         demo_step_delay=_env_float("DEMO_STEP_DELAY", DEFAULT_DEMO_STEP_DELAY, min_value=0.0),
+        github_event_name=os.environ.get("GITHUB_EVENT_NAME", "").strip(),
+        github_event_path=os.environ.get("GITHUB_EVENT_PATH", "").strip(),
+        issue_number=_env_optional_int("ISSUE_NUMBER"),
     )

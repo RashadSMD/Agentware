@@ -4,28 +4,33 @@ on:
   workflow_run:
     workflows: ["CI"]
     types: [completed]
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  issues:
+    types: [opened, edited]
 
-# Least-privilege permissions: read repo & CI logs, post/update PR comments only.
+# Least-privilege permissions: read repo & CI logs, comment/label on PRs and issues only.
 permissions:
   contents: read
   actions: read
   pull-requests: write
+  issues: write
 
-# Prevent duplicate runs for the same failed CI workflow_run from stacking.
+# Prevent duplicate runs for the same event target from stacking.
 concurrency:
-  group: build-agent-${{ github.event.workflow_run.id }}
+  group: build-agent-${{ github.event_name }}-${{ github.event.workflow_run.id || github.event.pull_request.number || github.event.issue.number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   report-failure:
-    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'failure') || github.event_name == 'pull_request_target' || github.event_name == 'issues' }}
     runs-on: ubuntu-latest
 
     steps:
-      # SECURITY: workflow_run jobs execute in the context of the default branch with
-      # elevated trust (including write permissions and secrets access). This workflow
-      # MUST NEVER check out, build, or execute the PR's untrusted code; it checks out
-      # only the default branch agent code and reads CI logs strictly via the GitHub API.
+      # SECURITY: workflow_run and pull_request_target jobs execute in the context of the
+      # default branch with elevated trust. This workflow MUST NEVER check out, build, or
+      # execute PR code; it checks out only the default branch agent code and reads diffs,
+      # issues, and CI logs strictly via the GitHub API.
       - name: Checkout default branch agent code only
         uses: actions/checkout@v4
 
@@ -37,16 +42,18 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run build-agent (read-only failure reporter and AI diagnoser)
+      - name: Run build-agent (shared read-only/propose-only orchestrator)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          RUN_ID: ${{ github.event.workflow_run.id || github.run_id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || github.sha }}
           PR_NUMBERS: ${{ toJson(github.event.workflow_run.pull_requests.*.number) }}
           WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt || 1 }}
           AGENT_ENABLED: ${{ vars.AGENT_ENABLED }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           LLM_MODELS: ${{ vars.LLM_MODELS }}
@@ -56,6 +63,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-agent-audit-${{ github.event.workflow_run.id }}
+          name: build-agent-audit-${{ github.event_name }}-${{ github.event.workflow_run.id || github.run_id }}
           path: audit_log.jsonl
           if-no-files-found: ignore

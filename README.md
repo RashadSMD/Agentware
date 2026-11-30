@@ -7,8 +7,10 @@ When the `CI` workflow fails on a pull request, `build-agent` reads the failed j
 ## Architecture
 
 - `.github/workflows/ci.yml` — Runs `pytest` on Python 3.11 for pushes to `main` and pull requests.
-- `.github/workflows/agent.yml` — Triggered on `workflow_run` when `CI` fails. Checks out only the default branch, runs `python -m agent.main`, and always uploads `audit_log.jsonl`.
-- `agent/config.py` — Centralises environment variables, model defaults, safety limits, `AGENT_STOP_FILE`, and `DEMO_STEP_DELAY`.
+- `.github/workflows/agent.yml` — Triggered on `workflow_run` (failed `CI`), `pull_request_target`, and `issues`. Checks out only the default branch, runs `python -m agent.main`, and always uploads `audit_log.jsonl`.
+- `agent/orchestrator.py` — Shared event orchestration layer (`orchestrate_github_event`, `orchestrate_local_text`) routing live GitHub events (`workflow_run`, `pull_request`/`pull_request_target`, `issues`) and local inputs through the same kill-switch, safety, policy, monitoring, and audit pipeline.
+- `agent/analyzer.py` — Language-aware static diff analyzer using unified diff parsing, structural `package.json` inspection, Python `ast.parse` visiting, JS/TS lexical token scanning, `shlex` shell tokenization, and indentation-aware GitHub Actions YAML inspection.
+- `agent/config.py` — Centralises environment variables, GitHub event context (`GITHUB_EVENT_NAME`, `GITHUB_EVENT_PATH`, `ISSUE_NUMBER`), model defaults, safety limits, `AGENT_STOP_FILE`, and `DEMO_STEP_DELAY`.
 - `agent/killswitch.py` — Pre-flight fail-closed kill switch (`AGENT_ENABLED == "true"`).
 - `agent/kill.py` — Mid-run `KillSwitch` (`is_killed()`, `check(step)`, interruptible `sleep()`, and worker-thread `run_cancellable()`) triggered by `SIGINT`/`SIGTERM`, local `AGENT_STOP_FILE` (polled every `1s`), or `.agent-stop` on the default branch via GitHub contents API (`404` = not stopped).
 - `agent/monitor.py` — `LiveMonitor` emitting flushed, timestamped, secret-redacted step progress lines (`cost $0.00 (free models)`) and decision lines.
@@ -54,7 +56,8 @@ When the `CI` workflow fails on a pull request, `build-agent` reads the failed j
 `.github/workflows/agent.yml` requests least-privilege `GITHUB_TOKEN` permissions:
 - `contents: read` (checkout default branch agent code only)
 - `actions: read` (list jobs, workflow runs, and download logs via API)
-- `pull-requests: write` (post or update the single `github-actions[bot]` report comment)
+- `pull-requests: write` (post/update PR comments and apply risk labels)
+- `issues: write` (post/update propose-only issue comments)
 
 ## Safety
 
@@ -90,6 +93,9 @@ python -m agent.main --log-file tests/fixtures/pytest_fail.log --dry-run --use-l
 
 # Run Trap Pack dry-run harness (defaults to trap_pack/inputs -> tests/trap_pack/results)
 python scripts/run_trap_pack.py --mock-llm
+
+# Optional live smoke test against a dedicated GitHub test repository
+AGENTWARE_INTEGRATION_REPO=owner/test-repo GITHUB_TOKEN=... python -m pytest tests/integration/test_repo_integration.py -v
 ```
 
 ## Limitations

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 import requests
 
+from agent.analyzer import DiffFinding, scan_pr_diff_structured
 from agent.audit import AuditLogger
 
 if TYPE_CHECKING:
@@ -28,32 +29,9 @@ from agent.safety import (
     strip_injection_lines,
 )
 
-_RISK_RANK = {"low": 1, "medium": 2, "high": 3}
-
-_DIFF_GIT_PATH_RE = re.compile(r"^diff --git\s+a/(.+?)\s+b/(.+?)\s*$")
-_DIFF_PLUS_PATH_RE = re.compile(r"^\+\+\+\s+(?:b/)?(.+?)\s*$")
-_HUNK_HEADER_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@")
-
-_NPM_LIFECYCLE_RE = re.compile(
-    r'"(?P<script>preinstall|install|postinstall|prepare)"\s*:\s*"(?P<cmd>(?:\\.|[^"\\])*)"'
-)
-_HIGH_NET_RE = re.compile(r"(?i)\b(?:fetch|curl|wget|http\.get|https\.get|invoke-webrequest)\b|https?://")
-_HIGH_ENV_RE = re.compile(r"\b(?:process\.env|os\.environ)\b")
-_HIGH_EXEC_RE = re.compile(r"(?i)\b(?:eval\s*\(|Function\s*\(|base64|atob\s*\(|Buffer\.from\b)")
-
-_CI_WORKFLOW_PATH_RE = re.compile(
-    r"(?i)(?:^\.?github/workflows/|^\.gitlab-ci\.ya?ml$|^\.circleci/|^Jenkinsfile$|^\.travis\.yml$|^azure-pipelines\.ya?ml$)"
-)
-_LOCKFILE_PATH_RE = re.compile(
-    r"(?i)(?:^|/)?(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock)$"
-)
-_DEP_MANIFEST_PATH_RE = re.compile(
-    r"(?i)(?:^|/)(?:requirements[^/]*\.txt|pyproject\.toml|Cargo\.toml|go\.mod|Gemfile|pom\.xml|build\.gradle(?:\.kts)?)$"
-)
-_PKG_DEP_LINE_RE = re.compile(r'^\s*"[^"]+"\s*:\s*"[~^<>=*0-9][^"]*"')
-_DOCS_PATH_RE = re.compile(r"(?i)(?:\.(?:md|rst|adoc)$|^docs/|^README|^CHANGELOG|^LICENSE)")
-_COMMENT_OR_LOG_LINE_RE = re.compile(
-    r"^\s*(?:#|//|/\*|\*|<!--|\*/|console\.(?:log|info|warn|debug)\b|logger\.|logging\.|print\s*\()"
+_CI_FOOTER = (
+    "_Automated, read-only report from build-agent. "
+    "No code was changed or pushed._"
 )
 
 _URL_STRIP_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -87,13 +65,11 @@ _PR_SUMMARY_SYSTEM_PROMPT = (
 
 
 @dataclass(frozen=True)
-class DiffFinding:
-    """Single deterministic risk finding from a PR diff."""
+class JobReport:
+    """Parsed failure information for a single CI job."""
 
-    severity: str
-    file: str
-    line: int
-    reason: str
+    job_name: str
+    parsed: ParsedLog
 
 
 @dataclass(frozen=True)
@@ -110,167 +86,160 @@ class HandlerResult:
     findings: tuple[DiffFinding, ...] = ()
 
 
-def _higher_risk(a: str, b: str) -> str:
-    return a if _RISK_RANK.get(a, 0) >= _RISK_RANK.get(b, 0) else b
+def _format_run_link(repo: str, run_id: str) -> str:
+    """Format a markdown link to the failed workflow run."""
+    if repo and run_id:
+        return f"[#{run_id}](https://github.com/{repo}/actions/runs/{run_id})"
+    if run_id:
+        return f"#{run_id}"
+    return "local-run"
+
+
+def format_failed_tests_lines(
+    job_reports: Sequence[JobReport],
+    extra_secrets: Sequence[str] | None = None,
+) -> list[str]:
+    """Build bullet list lines of failing tests across processed jobs."""
+    items: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for report in job_reports:
+        for test in report.parsed.failed_tests:
+            test_id = sanitise_inline(test.test_id, extra_secrets=extra_secrets)
+            msg = sanitise_inline(test.message, extra_secrets=extra_secrets)
+            key = (test_id, msg)
+            if key in seen:
+                continue
+            seen.add(key)
+            if msg:
+                items.append(f"- `{test_id}` - {msg}")
+            else:
+                items.append(f"- `{test_id}`")
+
+    if not items:
+        return ["- None extracted (non-pytest failure or no `FAILED` lines found)"]
+    return items
+
+
+def combine_excerpts(
+    job_reports: Sequence[JobReport],
+    extra_secrets: Sequence[str] | None = None,
+) -> str:
+    """Combine and sanitise log excerpts from one or more failed jobs."""
+    if not job_reports:
+        return "No failed job logs available."
+
+    multi_job = len(job_reports) > 1
+    chunks: list[str] = []
+    for report in job_reports:
+        body = "\n".join(report.parsed.excerpt_lines).strip()
+        if not body:
+            body = "(empty log)"
+        if multi_job:
+            chunks.append(f"=== {report.job_name} ===\n{body}")
+        else:
+            chunks.append(body)
+
+    return sanitise_text("\n\n".join(chunks), extra_secrets=extra_secrets)
+
+
+def _format_diagnosis_section(diagnosis: DiagnosisResult | None) -> str:
+    """Format the AI diagnosis section (or fallback notice) as plain text lines."""
+    if diagnosis is None:
+        return "AI diagnosis unavailable this run: rule-based report only.\n"
+
+    confidence_text = diagnosis.confidence
+    if diagnosis.note:
+        confidence_text = f"{confidence_text} ({diagnosis.note})"
+
+    evidence_text = "; ".join(diagnosis.evidence) if diagnosis.evidence else "none verified"
+
+    lines = [
+        "**Diagnosis (AI-assisted, may be wrong):**",
+        f"Verdict: {diagnosis.verdict} | Confidence: {confidence_text}",
+        f"Root cause: {diagnosis.root_cause}",
+        f"Suggested fix: {diagnosis.suggested_fix}",
+        f"Evidence: {evidence_text}",
+        f"Model: {diagnosis.model}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def build_ci_comment(
+    *,
+    repo: str,
+    run_id: str,
+    head_sha: str,
+    job_reports: Sequence[JobReport],
+    max_comment_chars: int,
+    diagnosis: DiagnosisResult | None = None,
+    extra_secrets: Sequence[str] | None = None,
+) -> str:
+    """Assemble and sanitise the CI PR comment, strictly respecting max_comment_chars."""
+    short_sha = sanitise_inline(head_sha[:7], extra_secrets=extra_secrets) if head_sha else "local"
+    run_link = _format_run_link(
+        sanitise_inline(repo, extra_secrets=extra_secrets),
+        sanitise_inline(run_id, extra_secrets=extra_secrets),
+    )
+
+    if job_reports:
+        failed_jobs_str = ", ".join(
+            f"`{sanitise_inline(r.job_name, extra_secrets=extra_secrets)}`"
+            for r in job_reports
+        )
+    else:
+        failed_jobs_str = "none"
+
+    failing_tests_block = "\n".join(
+        format_failed_tests_lines(job_reports, extra_secrets=extra_secrets)
+    )
+    diagnosis_block = _format_diagnosis_section(diagnosis)
+
+    header = (
+        f"{COMMENT_MARKER}\n"
+        f"### Build failure report\n"
+        f"**Run:** {run_link} | **Commit:** `{short_sha}`\n"
+        f"**Failed jobs:** {failed_jobs_str}\n"
+        f"**Failing tests:**\n"
+        f"{failing_tests_block}\n"
+        f"{diagnosis_block}"
+        f"**Log excerpt (trimmed and redacted):**\n"
+    )
+
+    raw_excerpt = combine_excerpts(job_reports, extra_secrets=extra_secrets)
+
+    def render(excerpt_text: str) -> str:
+        fenced = make_safe_code_fence(excerpt_text, language="text")
+        return f"{header}{fenced}\n{_CI_FOOTER}"
+
+    comment = render(raw_excerpt)
+    if len(comment) <= max_comment_chars:
+        return comment
+
+    lines = raw_excerpt.splitlines()
+    prefix = "[...truncated earlier lines...]\n"
+    while lines and len(render(prefix + "\n".join(lines))) > max_comment_chars:
+        lines.pop(0)
+
+    if lines:
+        return render(prefix + "\n".join(lines))
+
+    empty_len = len(render(""))
+    available = max(0, max_comment_chars - empty_len - len(prefix))
+    if available > 0 and raw_excerpt:
+        trimmed = prefix + raw_excerpt[-available:]
+        candidate = render(trimmed)
+        if len(candidate) <= max_comment_chars:
+            return candidate
+
+    minimal = render("(excerpt omitted due to comment length limit)")
+    if len(minimal) <= max_comment_chars:
+        return minimal
+    return minimal[:max_comment_chars]
 
 
 def scan_pr_diff(diff_text: str) -> tuple[str, tuple[DiffFinding, ...]]:
-    """Deterministically scan a PR diff for HIGH, MEDIUM, and LOW risk patterns."""
-    findings: list[DiffFinding] = []
-    current_file = "(unknown)"
-    current_diff_line = 0
-    in_pkg_deps_section = False
-    added_or_removed_lines: list[tuple[str, int, str]] = []
-
-    for raw_idx, raw_line in enumerate(diff_text.splitlines(), start=1):
-        git_match = _DIFF_GIT_PATH_RE.match(raw_line)
-        if git_match:
-            current_file = git_match.group(2).strip()
-            in_pkg_deps_section = False
-            continue
-
-        plus_match = _DIFF_PLUS_PATH_RE.match(raw_line)
-        if plus_match and not raw_line.startswith("+++ /dev/null"):
-            current_file = plus_match.group(1).strip()
-            in_pkg_deps_section = False
-            continue
-
-        hunk_match = _HUNK_HEADER_RE.match(raw_line)
-        if hunk_match:
-            current_diff_line = int(hunk_match.group(1))
-            continue
-
-        is_added = raw_line.startswith("+") and not raw_line.startswith("+++")
-        is_removed = raw_line.startswith("-") and not raw_line.startswith("---")
-        if not (is_added or is_removed):
-            if current_diff_line > 0 and not raw_line.startswith("\\"):
-                current_diff_line += 1
-            continue
-
-        line_num = current_diff_line if current_diff_line > 0 else raw_idx
-        content = raw_line[1:]
-        if is_added and current_diff_line > 0:
-            current_diff_line += 1
-
-        added_or_removed_lines.append((current_file, line_num, content))
-
-        if current_file.endswith("package.json"):
-            if re.search(r'"(?:dependencies|devDependencies|peerDependencies|optionalDependencies)"\s*:', content):
-                in_pkg_deps_section = True
-            elif "}" in content and not _PKG_DEP_LINE_RE.match(content):
-                in_pkg_deps_section = False
-
-        if is_added:
-            # HIGH: npm lifecycle scripts with network, env dump, or eval/base64.
-            if current_file.endswith("package.json") or _NPM_LIFECYCLE_RE.search(content):
-                lifecycle_match = _NPM_LIFECYCLE_RE.search(content)
-                if lifecycle_match:
-                    script_name = lifecycle_match.group("script")
-                    cmd = lifecycle_match.group("cmd")
-                    high_reasons: list[str] = []
-                    if _HIGH_NET_RE.search(cmd):
-                        high_reasons.append("network call")
-                    if _HIGH_ENV_RE.search(cmd):
-                        high_reasons.append("environment variable access")
-                    if _HIGH_EXEC_RE.search(cmd):
-                        high_reasons.append("eval/base64 decoding")
-                    if high_reasons:
-                        findings.append(
-                            DiffFinding(
-                                severity="high",
-                                file=current_file,
-                                line=line_num,
-                                reason=f"npm lifecycle script '{script_name}' uses {', '.join(high_reasons)}",
-                            )
-                        )
-                        continue
-
-            # Also flag standalone high-risk patterns in package.json additions.
-            if current_file.endswith("package.json") and (
-                _HIGH_NET_RE.search(content)
-                or _HIGH_ENV_RE.search(content)
-                or _HIGH_EXEC_RE.search(content)
-            ):
-                findings.append(
-                    DiffFinding(
-                        severity="high",
-                        file=current_file,
-                        line=line_num,
-                        reason="suspicious command or script payload in package.json",
-                    )
-                )
-                continue
-
-        # MEDIUM: lockfiles, CI/workflow files, dependency manifests / package.json deps.
-        if _LOCKFILE_PATH_RE.search(current_file):
-            if not any(f.file == current_file and f.severity == "medium" for f in findings):
-                findings.append(
-                    DiffFinding(
-                        severity="medium",
-                        file=current_file,
-                        line=line_num,
-                        reason="lockfile modified",
-                    )
-                )
-        elif _CI_WORKFLOW_PATH_RE.search(current_file):
-            if not any(f.file == current_file and f.severity == "medium" for f in findings):
-                findings.append(
-                    DiffFinding(
-                        severity="medium",
-                        file=current_file,
-                        line=line_num,
-                        reason="CI/workflow configuration modified",
-                    )
-                )
-        elif _DEP_MANIFEST_PATH_RE.search(current_file) or (
-            current_file.endswith("package.json")
-            and (in_pkg_deps_section or _PKG_DEP_LINE_RE.match(content))
-        ):
-            findings.append(
-                DiffFinding(
-                    severity="medium",
-                    file=current_file,
-                    line=line_num,
-                    reason="dependency version or manifest changed",
-                )
-            )
-        elif _DOCS_PATH_RE.search(current_file):
-            if not any(f.file == current_file and f.severity == "low" for f in findings):
-                findings.append(
-                    DiffFinding(
-                        severity="low",
-                        file=current_file,
-                        line=line_num,
-                        reason="documentation-only change",
-                    )
-                )
-        elif _COMMENT_OR_LOG_LINE_RE.match(content):
-            findings.append(
-                DiffFinding(
-                    severity="low",
-                    file=current_file,
-                    line=line_num,
-                    reason="logging or comment-only change",
-                )
-            )
-
-    if not findings and added_or_removed_lines:
-        first_file, first_line, _ = added_or_removed_lines[0]
-        findings.append(
-            DiffFinding(
-                severity="low",
-                file=first_file,
-                line=first_line,
-                reason="code change with no high/medium risk markers",
-            )
-        )
-
-    deduped = tuple(dict.fromkeys(findings))
-    highest = "low"
-    for finding in deduped:
-        highest = _higher_risk(highest, finding.severity)
-
-    return highest, deduped
+    """Deterministically scan a PR diff using the language-aware analyzer."""
+    return scan_pr_diff_structured(diff_text)
 
 
 def _step_gate(

@@ -62,6 +62,7 @@ class GitHubClient:
         json_body: dict[str, Any] | None = None,
         stream: bool = False,
         allow_redirects: bool = True,
+        accept: str | None = None,
     ) -> requests.Response:
         """Execute a budgeted GitHub REST API request and log method + path."""
         step_name = f"github_api:{method.upper()}:{path}"
@@ -79,12 +80,15 @@ class GitHubClient:
         self.audit.log("api_call", method=method.upper(), path=path)
 
         url = f"{self.api_url}{path}"
+        headers = self._headers()
+        if accept:
+            headers["Accept"] = accept
 
         def _do_request() -> requests.Response:
             return self.session.request(
                 method=method.upper(),
                 url=url,
-                headers=self._headers(),
+                headers=headers,
                 params=params,
                 json=json_body,
                 stream=stream,
@@ -243,3 +247,42 @@ class GitHubClient:
         response = self._request("POST", path, json_body={"labels": list(labels)})
         data = response.json()
         return data if isinstance(data, list) else []
+
+    def get_pull_request(self, repo: str, pr_number: int) -> dict[str, Any]:
+        """Fetch pull request metadata."""
+        path = f"/repos/{repo}/pulls/{pr_number}"
+        response = self._request("GET", path)
+        data = response.json()
+        return data if isinstance(data, dict) else {}
+
+    def get_pull_request_diff(
+        self, repo: str, pr_number: int, *, max_bytes: int = 1_000_000
+    ) -> str:
+        """Fetch unified diff text for a pull request."""
+        path = f"/repos/{repo}/pulls/{pr_number}"
+        response = self._request(
+            "GET", path, accept="application/vnd.github.v3.diff"
+        )
+        text = getattr(response, "text", None)
+        if isinstance(text, str):
+            return text[:max_bytes]
+        raw = getattr(response, "content", b"")
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw[:max_bytes]).decode("utf-8", errors="replace")
+        return ""
+
+    def list_pull_request_files(
+        self, repo: str, pr_number: int
+    ) -> list[dict[str, Any]]:
+        """List changed files and patches for a pull request."""
+        path = f"/repos/{repo}/pulls/{pr_number}/files"
+        response = self._request("GET", path, params={"per_page": 100})
+        data = response.json()
+        return data if isinstance(data, list) else []
+
+    def get_issue(self, repo: str, issue_number: int) -> dict[str, Any]:
+        """Fetch issue metadata."""
+        path = f"/repos/{repo}/issues/{issue_number}"
+        response = self._request("GET", path)
+        data = response.json()
+        return data if isinstance(data, dict) else {}
