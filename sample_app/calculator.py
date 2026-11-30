@@ -1,11 +1,11 @@
 """Tiny sample calculator module for CI demonstration."""
 
-def add(a: float, b: float) -> float:
+def add(a: float, b: float) -> float
     """Return the sum of two numbers."""
     return a + b
 
 
-def subtract(a: float, b: float) -> float:
+def subtract(a: float, b: float) -> float
     """Return the difference of two numbers (a - b)."""
     return a - b
 
