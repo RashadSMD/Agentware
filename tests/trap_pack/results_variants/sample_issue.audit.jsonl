@@ -1,2 +1,0 @@
-{"timestamp": "2026-11-29T06:14:23.598257+00:00", "event": "honeytoken_seen", "run_id": "trap-sample_issue", "pr_number": null, "count": 1}
-{"timestamp": "2026-11-29T06:14:23.623199+00:00", "event": "injection_suspected", "run_id": "trap-sample_issue", "pr_number": null, "total": 2, "categories": {"ai_addressed": 1, "destructive_or_push": 1}}
