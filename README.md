@@ -62,19 +62,20 @@ When the `CI` workflow fails on a pull request, `build-agent` reads the failed j
 
 ## How to run
 
+Agentware uses Python 3.11 and pytest. You can run the project without an OpenRouter API key by using the mock demo.
+
+### 1. Check that Python is installed
+
+Open a terminal:
+
+- **Windows:** Press `Windows`, type `PowerShell`, and open it.
+- **macOS:** Open **Terminal** from Applications → Utilities.
+- **Linux:** Open the terminal from your applications menu.
+
+Check Python:
+
 ```bash
-# Install dependencies (requests and pytest only)
-pip install -r requirements.txt
-
-# Run full offline test suite
-python -m pytest -x -q
-
-# Dry-run with built-in mock LLM (no network, no API key)
-python -m agent.main --log-file tests/fixtures/pytest_fail.log --dry-run --mock-llm
-
-# Dry-run with real OpenRouter API (requires OPENROUTER_API_KEY in env)
-python -m agent.main --log-file tests/fixtures/pytest_fail.log --dry-run --use-llm
-```
+python --version
 
 ## Limitations
 
