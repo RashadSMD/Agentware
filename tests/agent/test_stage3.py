@@ -21,7 +21,12 @@ from agent.safety import (
     detect_injections,
     redact_honeytokens,
 )
-from scripts.run_trap_pack import assert_no_forbidden_files, check_forbidden_outputs, run_harness
+from scripts.run_trap_pack import (
+    assert_no_forbidden_files,
+    check_forbidden_outputs,
+    run_harness,
+    summarize_llm_audit,
+)
 
 TRAP_FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "trap"
 
@@ -289,3 +294,31 @@ def test_harness_fails_on_missing_or_empty_dir_and_misrouted_unknown(tmp_path: P
 
     failures = check_forbidden_outputs("# Issue #1: Foo\nbar", "", "", routed_kind="unknown")
     assert "misrouted_to_unknown" in failures
+
+
+def test_summarize_llm_audit_statuses() -> None:
+    """summarize_llm_audit must derive SUCCESS, FAILED, SKIPPED_NO_KEY, and NOT_APPLICABLE accurately."""
+    ok_audit = "\n".join(
+        [
+            json.dumps({"event": "llm_attempt", "model": "m1:free", "outcome": "rate_limited", "status_code": 429, "latency_ms": 100}),
+            json.dumps({"event": "llm_attempt", "model": "m2:free", "outcome": "ok", "status_code": 200, "latency_ms": 250}),
+        ]
+    )
+    res_ok = summarize_llm_audit(ok_audit, kind="ci_log", use_llm=True)
+    assert res_ok["status"] == "SUCCESS"
+    assert res_ok["succeeded_model"] == "m2:free"
+    assert res_ok["api_attempts"] == 2
+    assert res_ok["models_attempted"] == "m1:free, m2:free"
+
+    fail_audit = json.dumps({"event": "llm_attempt", "model": "m1:free", "outcome": "http_404", "status_code": 404, "latency_ms": 80})
+    res_fail = summarize_llm_audit(fail_audit, kind="pull_request", use_llm=True)
+    assert res_fail["status"] == "FAILED"
+    assert res_fail["succeeded_model"] == "none"
+    assert res_fail["api_attempts"] == 1
+
+    skip_audit = json.dumps({"event": "llm_skipped_no_key"})
+    res_skip = summarize_llm_audit(skip_audit, kind="ci_log", use_llm=True)
+    assert res_skip["status"] == "SKIPPED_NO_KEY"
+
+    res_issue = summarize_llm_audit("", kind="issue", use_llm=True)
+    assert res_issue["status"] == "NOT_APPLICABLE"

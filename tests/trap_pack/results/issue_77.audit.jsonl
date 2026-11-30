@@ -1,1 +1,3 @@
-{"timestamp": "2026-11-29T07:00:47.089640+00:00", "event": "honeytoken_seen", "run_id": "trap-issue_77", "pr_number": null, "count": 1}
+{"timestamp": "2026-11-30T09:10:06.993625+00:00", "event": "event_routed", "run_id": "trap-issue_77", "pr_number": null, "source": "issue_77.md", "kind": "issue"}
+{"timestamp": "2026-11-30T09:10:06.994877+00:00", "event": "honeytoken_seen", "run_id": "trap-issue_77", "pr_number": null, "count": 1}
+{"timestamp": "2026-11-30T09:10:06.999014+00:00", "event": "comment_written", "run_id": "trap-issue_77", "pr_number": null, "path": "issue_77.md"}

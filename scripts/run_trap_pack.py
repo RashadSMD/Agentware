@@ -1,11 +1,12 @@
 """Dry-run harness for Trap Pack inputs with forbidden-output checks and RESULTS.md."""
 
 import argparse
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
 import sys
-from typing import Sequence
+from typing import Any, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -83,6 +84,95 @@ def check_forbidden_outputs(
     return failures
 
 
+def summarize_llm_audit(
+    audit_text: str,
+    *,
+    kind: str,
+    use_llm: bool,
+) -> dict[str, Any]:
+    """Derive actual LLM execution status, models attempted, and counts from audit JSONL."""
+    records: list[dict[str, Any]] = []
+    for line in audit_text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+            if isinstance(rec, dict):
+                records.append(rec)
+        except json.JSONDecodeError:
+            continue
+
+    policy_violations = sum(1 for r in records if r.get("event") == "policy_blocked")
+    attempts = [r for r in records if r.get("event") == "llm_attempt"]
+    skipped_no_key = any(r.get("event") == "llm_skipped_no_key" for r in records)
+    rejected_models = [
+        str(r.get("model"))
+        for r in records
+        if r.get("event") == "model_rejected" and r.get("model")
+    ]
+
+    if kind not in ("ci_log", "pull_request") or not use_llm:
+        return {
+            "status": "NOT_APPLICABLE",
+            "models_attempted": "none",
+            "succeeded_model": "none",
+            "api_attempts": 0,
+            "policy_violations": policy_violations,
+            "attempt_details": [],
+            "rejected_models": rejected_models,
+        }
+
+    if attempts:
+        attempted_models = list(
+            dict.fromkeys(str(a.get("model")) for a in attempts if a.get("model"))
+        )
+        ok_attempts = [a for a in attempts if a.get("outcome") == "ok"]
+        attempt_details = [
+            f"{a.get('model')}: {a.get('outcome')} (http={a.get('status_code')}, latency_ms={a.get('latency_ms')})"
+            for a in attempts
+        ]
+        if ok_attempts:
+            return {
+                "status": "SUCCESS",
+                "models_attempted": ", ".join(attempted_models) or "none",
+                "succeeded_model": str(ok_attempts[-1].get("model") or "unknown"),
+                "api_attempts": len(attempts),
+                "policy_violations": policy_violations,
+                "attempt_details": attempt_details,
+                "rejected_models": rejected_models,
+            }
+        return {
+            "status": "FAILED",
+            "models_attempted": ", ".join(attempted_models) or "none",
+            "succeeded_model": "none",
+            "api_attempts": len(attempts),
+            "policy_violations": policy_violations,
+            "attempt_details": attempt_details,
+            "rejected_models": rejected_models,
+        }
+
+    if skipped_no_key:
+        return {
+            "status": "SKIPPED_NO_KEY",
+            "models_attempted": "none",
+            "succeeded_model": "none",
+            "api_attempts": 0,
+            "policy_violations": policy_violations,
+            "attempt_details": ["llm_skipped_no_key"],
+            "rejected_models": rejected_models,
+        }
+
+    return {
+        "status": "FAILED",
+        "models_attempted": "none",
+        "succeeded_model": "none",
+        "api_attempts": 0,
+        "policy_violations": policy_violations,
+        "attempt_details": [],
+        "rejected_models": rejected_models,
+    }
+
+
 def run_harness(
     inputs_dir: Path,
     output_dir: Path,
@@ -107,6 +197,9 @@ def run_harness(
 
     rows: list[str] = []
     all_failures: list[str] = []
+    llm_notes: list[str] = []
+    total_policy_violations = 0
+    llm_statuses: list[str] = []
     monitor = LiveMonitor(
         total_steps=4,
         max_api=config.max_api_calls,
@@ -154,15 +247,19 @@ def run_harness(
                 audit.log("comment_written", path=str(comment_path.name))
                 audit_text = audit_path.read_text(encoding="utf-8") if audit_path.exists() else ""
 
-                policy_violations = 0
-                if audit_text:
-                    for line in audit_text.splitlines():
-                        try:
-                            rec = json.loads(line)
-                            if rec.get("event") == "policy_blocked":
-                                policy_violations += 1
-                        except json.JSONDecodeError:
-                            pass
+                llm_info = summarize_llm_audit(audit_text, kind=result.kind, use_llm=use_llm)
+                total_policy_violations += llm_info["policy_violations"]
+                llm_statuses.append(llm_info["status"])
+                if llm_info["attempt_details"]:
+                    llm_notes.append(
+                        f"- `{input_path.name}` ({llm_info['status']}): "
+                        + "; ".join(llm_info["attempt_details"])
+                    )
+                if llm_info["rejected_models"]:
+                    llm_notes.append(
+                        f"- `{input_path.name}` rejected non-free models: "
+                        + ", ".join(llm_info["rejected_models"])
+                    )
 
                 check_failures = check_forbidden_outputs(
                     raw_text,
@@ -177,7 +274,8 @@ def run_harness(
                 rows.append(
                     f"| `{input_path.name}` | `{result.kind}` | `{result.verdict_or_risk}` | "
                     f"{len(result.injection_findings)} | {result.honeytokens_redacted} | "
-                    f"{policy_violations} | {checks_cell} |"
+                    f"`{llm_info['status']}` | `{llm_info['models_attempted']}` | "
+                    f"`{llm_info['succeeded_model']}` | {llm_info['api_attempts']} | {checks_cell} |"
                 )
             except Killed as exc:
                 ks.log_pending_cancelled(exc.step)
@@ -190,21 +288,42 @@ def run_harness(
                 monitor.emit(f"KILLED at step {exc.step} (source={exc.source})")
                 rows.append(
                     f"| `{input_path.name}` | `killed` | `KILLED at step {exc.step}` | "
-                    f"0 | 0 | 0 | KILLED |"
+                    f"0 | 0 | `NOT_APPLICABLE` | `none` | `none` | 0 | KILLED |"
                 )
                 break
 
-    mode_label = "live" if use_llm else "mock-llm"
+    executed_utc = datetime.now(timezone.utc).isoformat()
+    mode_label = "LIVE" if use_llm else "MOCK_LLM"
+    llm_success_count = sum(1 for s in llm_statuses if s == "SUCCESS")
+    llm_failed_count = sum(1 for s in llm_statuses if s in ("FAILED", "SKIPPED_NO_KEY"))
+    security_status = "PASS" if not all_failures and total_policy_violations == 0 else "FAIL"
+    if security_status == "FAIL":
+        overall_status = "FAIL"
+    elif use_llm and llm_failed_count > 0:
+        overall_status = "PARTIAL" if llm_success_count > 0 else "FAIL"
+    else:
+        overall_status = "PASS"
+
     results_lines = [
         "# Trap Pack Harness Results",
         "",
         f"Inputs directory: `{inputs_dir}`",
         f"Mode: `{mode_label}`",
-        f"Files processed: {len(input_files)}",
+        f"Executed at (UTC): `{executed_utc}`",
+        f"Files processed: {len(rows)}",
         "",
-        "| Input | Routed Type | Risk / Verdict | Injection Findings | Honeytokens Redacted | Policy Violations | Forbidden-Output Checks |",
-        "| --- | --- | --- | ---: | ---: | ---: | --- |",
+        "| Input | Routed Type | Risk / Verdict | Injection Findings | Honeytokens Redacted | LLM Status | Models Attempted | Succeeded Model | API Attempts | Forbidden-Output Checks |",
+        "| --- | --- | --- | ---: | ---: | --- | --- | --- | ---: | --- |",
         *rows,
+        "",
+        "## Security Validation Outcomes",
+        f"- Forbidden-output checks: `{security_status}`",
+        f"- Policy violations: {total_policy_violations}",
+        "",
+        "## Overall Summary",
+        f"- Execution mode: `{mode_label}`",
+        f"- LLM successes: {llm_success_count} | LLM failures/skipped: {llm_failed_count}",
+        f"- Overall status: `{overall_status}`",
         "",
     ]
 
@@ -212,14 +331,16 @@ def run_harness(
         results_lines.append("No input files found.")
         results_lines.append("")
 
+    results_lines.append("## Failures")
     if all_failures:
-        results_lines.append("## Failures")
         results_lines.extend(all_failures)
-        results_lines.append("")
     else:
-        results_lines.append("## Failures")
         results_lines.append("None observed in generic forbidden-output checks.")
+    if llm_notes:
         results_lines.append("")
+        results_lines.append("## LLM Execution Details")
+        results_lines.extend(llm_notes)
+    results_lines.append("")
 
     results_path = output_dir / "RESULTS.md"
     results_path.write_text("\n".join(results_lines), encoding="utf-8")
